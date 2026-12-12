@@ -945,3 +945,77 @@ fn test_sfts_decode_hardened_and_utf8_errors() ! {
 		errors.destroy_error(err)
 	}
 }
+
+fn test_closed_clone_handle_max_u32_and_robertson_negative_threshold() ! {
+	bg := bctx.background()
+	mut cfg := make_ft_cfg(.term_freq_only, .doc_id_asc, 1048576, []string{})
+	cfg = IndexConfig{
+		...cfg
+		bm25: Bm25Params{
+			k1:       1.2
+			b:        0.75
+			idf_mode: .robertson_classic
+		}
+	}
+	mut idx := new_index(cfg)!
+	defer {
+		idx.destroy()
+	}
+	max_id := DocId(max_u32)
+	idx.add(Document{ id: 1, body: 'common term' })!
+	idx.add(Document{ id: 2, body: 'common term' })!
+	idx.add(Document{ id: max_id, body: 'common term' })!
+	assert idx.contains(max_id)
+
+	// Robertson classic IDF is strictly negative when df == N == 3.
+	mut r_none := idx.search_text(&bg, 'common', .all_terms, SearchOptions{
+		top_k:     5
+		threshold: .none_threshold
+	})!
+	assert r_none.len() == 3 && r_none.total_matched() == 3
+	neg_score := r_none.at(0)!.score
+	assert neg_score < 0.0
+	assert r_none.at(2)!.doc_id == max_id
+	r_none.destroy()
+
+	// min_score = 0.0 filters out all negative Robertson matches and total_matched == 0.
+	mut r_zero := idx.search_text(&bg, 'common', .all_terms, SearchOptions{
+		top_k:     5
+		threshold: .min_score
+		min_score: 0.0
+	})!
+	assert r_zero.len() == 0 && r_zero.total_matched() == 0
+	r_zero.destroy()
+
+	// min_score = exact negative score retains all 3 matches.
+	mut r_exact := idx.search_text(&bg, 'common', .all_terms, SearchOptions{
+		top_k:     2
+		threshold: .min_score
+		min_score: neg_score
+	})!
+	assert r_exact.len() == 2 && r_exact.total_matched() == 3
+	r_exact.destroy()
+
+	// SFTS encode/decode + remove with max_u32 DocId.
+	raw := idx.encode_bytes()!
+	defer {
+		unsafe { raw.free() }
+	}
+	mut idx2 := decode_bytes(raw, cfg)!
+	defer {
+		idx2.destroy()
+	}
+	assert idx2.contains(max_id)
+	rm := idx2.remove(max_id)!
+	assert rm.removed && !idx2.contains(max_id)
+
+	// Closing Index must reject subsequent clone_handle() with err_closed.
+	idx.close()!
+	if mut cl := idx.clone_handle() {
+		cl.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_closed
+		errors.destroy_error(err)
+	}
+}

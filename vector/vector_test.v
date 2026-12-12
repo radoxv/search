@@ -918,3 +918,57 @@ fn test_codec_structural_and_norm_validation() ! {
 		errors.destroy_error(err)
 	}
 }
+
+fn test_closed_hnsw_clone_handle_and_max_u32_id() ! {
+	ctx := bctx.background()
+	cfg_h := make_hnsw_cfg(2, .l2, 262144)
+	mut h := new_hnsw_index(cfg_h)!
+	defer {
+		h.destroy()
+	}
+	v_hi := [3.0, 4.0]
+	defer {
+		unsafe { v_hi.free() }
+	}
+	max_id := VectorId(max_u32)
+	h.add(max_id, v_hi)!
+	assert h.contains(max_id)
+	mut res_h := h.nearest(&ctx, v_hi, 1, HnswSearchOptions{ ef_search: 4 })!
+	assert res_h.len() == 1 && res_h.at(0)!.id == max_id
+	res_h.destroy()
+
+	raw_h := h.encode_bytes()!
+	defer {
+		unsafe { raw_h.free() }
+	}
+	mut h2 := decode_hnsw_bytes(raw_h, cfg_h)!
+	defer {
+		h2.destroy()
+	}
+	assert h2.contains(max_id)
+	rm_h := h2.remove(max_id)!
+	assert rm_h.removed && !h2.contains(max_id)
+
+	// Closing HnswIndex must reject subsequent clone_handle() with err_closed.
+	h.close()!
+	if mut cl := h.clone_handle() {
+		cl.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_closed
+		errors.destroy_error(err)
+	}
+
+	// FlatIndex max_u32 boundary.
+	cfg_f := make_flat_cfg(2, .l2, .id_asc, 65536)
+	mut f := new_flat_index(cfg_f)!
+	defer {
+		f.destroy()
+	}
+	f.add(max_id, v_hi)!
+	mut res_f := f.nearest(&ctx, v_hi, 1)!
+	assert res_f.len() == 1 && res_f.at(0)!.id == max_id
+	res_f.destroy()
+	rm_f := f.remove(max_id)!
+	assert rm_f.removed && !f.contains(max_id)
+}

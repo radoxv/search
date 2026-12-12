@@ -256,9 +256,16 @@ pub fn (idx &HnswIndex) clone_handle() !HnswIndex {
 	if !idx.initialized || idx.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
 	}
-	_ = stdatomic.add_i64(&idx.state.refs, 1)
+	mut st := idx.state
+	st.mtx.lock()
+	if st.closed {
+		st.mtx.unlock()
+		return errors.new_literal(err_closed, .closed, 'hnsw index is closed')
+	}
+	_ = stdatomic.add_i64(&st.refs, 1)
+	st.mtx.unlock()
 	return HnswIndex{
-		state:       idx.state
+		state:       st
 		initialized: true
 	}
 }

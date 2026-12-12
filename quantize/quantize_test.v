@@ -868,3 +868,37 @@ fn test_pq_aggregate_lease_and_container_preflight() ! {
 	_ = q.remove(2)!
 	assert q.state.budget.active_leases() == 1
 }
+
+fn test_pq_max_u32_id_roundtrip() ! {
+	bg := bctx.background()
+	cfg := make_pq_cfg(4, 2, 2, 65536)
+	mut q := new_quantized_index(cfg)!
+	defer {
+		q.destroy()
+	}
+	samples := [0.0, 0.0, 0.0, 0.0, 4.0, 4.0, 4.0, 4.0]
+	v := [4.0, 4.0, 4.0, 4.0]
+	defer {
+		unsafe {
+			samples.free()
+			v.free()
+		}
+	}
+	_ = q.train(&bg, samples)!
+	max_id := vector.VectorId(max_u32)
+	q.add(max_id, v)!
+	mut res := q.nearest(&bg, v, 1)!
+	assert res.len() == 1 && res.at(0)!.id == max_id
+	res.destroy()
+	raw := q.encode_bytes()!
+	defer {
+		unsafe { raw.free() }
+	}
+	mut q2 := decode_bytes(raw, cfg)!
+	defer {
+		q2.destroy()
+	}
+	assert q2.contains(max_id)
+	rm := q2.remove(max_id)!
+	assert rm.removed && !q2.contains(max_id)
+}

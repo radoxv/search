@@ -577,3 +577,40 @@ fn test_fingerprint_canonical_and_sensitive() ! {
 	assert fp1 != fp3
 	assert fp1 != fp4
 }
+
+fn test_analyze_into_empty_input_and_undersized_meta() ! {
+	mut az := new_analyzer(base_cfg())!
+	defer {
+		az.destroy()
+	}
+	mut empty_in := []u8{}
+	mut empty_dst := []u8{}
+	mut empty_meta := []TokenMeta{}
+	nb, nt := az.analyze_into(empty_in, mut empty_dst, mut empty_meta)!
+	assert nb == 0 && nt == 0
+
+	raw := 'boiler sensor'.bytes()
+	defer {
+		unsafe { raw.free() }
+	}
+	mut big_dst := []u8{len: 32, init: u8(0xcc)}
+	mut tiny_meta := []TokenMeta{len: 1, init: TokenMeta{
+		position: 99
+	}}
+	defer {
+		unsafe {
+			big_dst.free()
+			tiny_meta.free()
+		}
+	}
+	if _, _ := az.analyze_into(raw, mut big_dst, mut tiny_meta) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_buffer_too_small
+		errors.destroy_error(err)
+	}
+	for b in big_dst {
+		assert b == u8(0xcc)
+	}
+	assert tiny_meta[0].position == 99
+}

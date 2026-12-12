@@ -1019,3 +1019,49 @@ fn test_fuse_subnormal_min_max_precision() ! {
 	assert math.abs(res.at(0)!.score - 1.0) < 1e-12
 	assert math.abs(res.at(1)!.score - 0.0) < 1e-12
 }
+
+fn test_hybrid_max_u32_id_roundtrip() ! {
+	cfg := HybridConfig{
+		fulltext:       make_ft_cfg(1048576, []string{})
+		vector_backend: .hnsw_ann
+		hnsw:           make_hnsw_cfg(2, 262144)
+		fusion:         make_rrf_cfg()
+	}
+	mut h := new_hybrid_index(cfg)!
+	defer {
+		h.destroy()
+	}
+	emb := [1.0, 0.0]
+	defer {
+		unsafe { emb.free() }
+	}
+	max_id := u32(max_u32)
+	h.add(HybridDocument{
+		id:        max_id
+		body:      'boiler temperature alert'
+		embedding: emb
+	})!
+	ctx := bctx.background()
+	mut res := h.search(&ctx, 'temperature', emb, HybridSearchOptions{
+		top_k:              1
+		lexical_candidates: 2
+		vector_candidates:  2
+		multi_term:         .all_terms
+		hnsw_ef_search:     4
+		tag_filter:         .none_filter
+	})!
+	assert res.len() == 1 && res.at(0)!.id == max_id
+	res.destroy()
+
+	raw := h.encode_bytes()!
+	defer {
+		unsafe { raw.free() }
+	}
+	mut h2 := decode_hybrid_bytes(raw, cfg)!
+	defer {
+		h2.destroy()
+	}
+	assert h2.contains(max_id)
+	rm := h2.remove(max_id)!
+	assert rm.removed && !h2.contains(max_id)
+}
