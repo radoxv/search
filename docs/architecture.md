@@ -138,11 +138,11 @@ analyzer specification (independent of runtime `stopword_seed`). Serialized
    `memory_budget_bytes` ceilings via `base.resources.Budget` leases so memory
    exhaustion fails closed atomically with `err_limit_exceeded`.
 5. **CRC32C Framing & Atomic Persistence (`codec`, `storage.Store`):** binary
-   snapshots (`SFTS`, `SVFL`, `SHNS`, `SPQX`, `SHYB`) reuse `codec.Writer`/
-   `Reader` and `codec.encode_frame_into`/`decode_frame` requiring
-   `codec.ChecksumPolicy.crc32c`, and `HybridIndex.save_to_store`/
-   `load_from_store` persist and reload a single atomic `SHYB` envelope under
-   one key inside a single `storage.Transaction`.
+   snapshots (`SFTS`, `SVFL`, `SHNS`, `SPQX`, `SHYB`) reuse
+   `codec.encode_frame_into`/`codec.decode_frame` requiring
+   `codec.ChecksumPolicy.crc32c` over canonical little-endian payloads, and
+   `HybridIndex.save_to_store`/`load_from_store` persist and reload a single
+   atomic `SHYB` envelope under one key inside a single `storage.Transaction`.
 
 ### C. HNSW Physical Slots, Routing Bridges, and Filtering
 Graph nodes, edges, `entry_point_slot`, and the Roaring tombstone bitmap in

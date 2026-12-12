@@ -7,13 +7,18 @@ module vector
 
 import base.context as bctx
 import base.errors
+import base.resources
 import codec
 import collections.bitset
+import collections.hash
 import kernels
+import kernels.numeric
 import kernels.random
 import math
 import storage
 import storage.pages
+import sync
+import sync.stdatomic
 
 // Fixed binary framing constants for FlatIndex (SVFL) and HnswIndex (SHNS).
 pub const flat_magic = [u8(`S`), `V`, `F`, `L`]!
@@ -50,6 +55,9 @@ pub:
 pub struct PreparedVector {
 mut:
 	id          VectorId
+	vec         []f64
+	lease       resources.Lease
+	has_lease   bool
 	is_upsert   bool
 	index_id    u64
 	expected_rv u64
@@ -66,6 +74,14 @@ pub fn (mut p PreparedVector) destroy() {
 	if !p.initialized {
 		return
 	}
+	if p.has_lease {
+		p.lease.close()
+		p.has_lease = false
+	}
+	if p.vec.cap > 0 {
+		unsafe { p.vec.free() }
+	}
+	p.vec = []f64{}
 	p.id = 0
 	p.index_id = 0
 	p.expected_rv = 0
@@ -137,6 +153,30 @@ pub fn (m Metric) validate() ! {
 	}
 }
 
+fn map_numeric_err(e IError) IError {
+	code := errors.code_of(e)
+	errors.destroy_error(e)
+	if code == numeric.err_nan_or_inf {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite vector element')
+	}
+	if code == numeric.err_length_mismatch {
+		return errors.new_literal(err_dim_mismatch, .invalid_input, 'vector dimension mismatch')
+	}
+	return errors.new_literal(err_invalid_config, .invalid_input, 'invalid numeric policy')
+}
+
+fn map_kernels_err(e IError) IError {
+	code := errors.code_of(e)
+	errors.destroy_error(e)
+	if code == kernels.err_nan_or_inf {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite vector element')
+	}
+	if code == kernels.err_length_mismatch {
+		return errors.new_literal(err_dim_mismatch, .invalid_input, 'vector dimension mismatch')
+	}
+	return errors.new_literal(err_invalid_config, .invalid_input, 'invalid kernel policy')
+}
+
 // distance computes the distance between a and b (smaller is closer), rejecting
 // empty/mismatched slices, non-finite elements, and disallowed zero-norm inputs.
 pub fn (m Metric) distance(a []f64, b []f64) !f64 {
@@ -144,7 +184,141 @@ pub fn (m Metric) distance(a []f64, b []f64) !f64 {
 	if a.len == 0 || a.len != b.len {
 		return errors.new_literal(err_dim_mismatch, .invalid_input, 'vector dimensions must be non-empty and equal')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	match m.kind {
+		.l2_squared {
+			if m.fp_mode == .strict {
+				mut acc := numeric.new_accumulator(.reject) or { return map_numeric_err(err) }
+				for i in 0 .. a.len {
+					if !math.is_finite(a[i]) || !math.is_finite(b[i]) {
+						return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite vector element')
+					}
+					d := a[i] - b[i]
+					sq := d * d
+					if !math.is_finite(sq) {
+						return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite l2_squared term')
+					}
+					acc.add(sq) or { return map_numeric_err(err) }
+				}
+				res := acc.sum() or { return map_numeric_err(err) }
+				if !math.is_finite(res) {
+					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite l2_squared distance')
+				}
+				return res
+			}
+			mut s0 := 0.0
+			mut s1 := 0.0
+			mut s2 := 0.0
+			mut s3 := 0.0
+			mut i := 0
+			for a.len - i >= 4 {
+				if !math.is_finite(a[i]) || !math.is_finite(b[i])
+					|| !math.is_finite(a[i + 1]) || !math.is_finite(b[i + 1])
+					|| !math.is_finite(a[i + 2]) || !math.is_finite(b[i + 2])
+					|| !math.is_finite(a[i + 3]) || !math.is_finite(b[i + 3]) {
+					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite vector element')
+				}
+				d0 := a[i] - b[i]
+				d1 := a[i + 1] - b[i + 1]
+				d2 := a[i + 2] - b[i + 2]
+				d3 := a[i + 3] - b[i + 3]
+				s0 += d0 * d0
+				s1 += d1 * d1
+				s2 += d2 * d2
+				s3 += d3 * d3
+				i += 4
+			}
+			for i < a.len {
+				if !math.is_finite(a[i]) || !math.is_finite(b[i]) {
+					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite vector element')
+				}
+				d := a[i] - b[i]
+				s0 += d * d
+				i++
+			}
+			res := (s0 + s1) + (s2 + s3)
+			if !math.is_finite(res) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite l2_squared distance')
+			}
+			return res
+		}
+		.l2 {
+			mut scale := 0.0
+			mut ssq := 1.0
+			for i in 0 .. a.len {
+				if !math.is_finite(a[i]) || !math.is_finite(b[i]) {
+					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite vector element')
+				}
+				abs_x := math.abs(a[i] - b[i])
+				if !math.is_finite(abs_x) {
+					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite l2 difference')
+				}
+				if abs_x != 0.0 {
+					if scale < abs_x {
+						r := scale / abs_x
+						ssq = 1.0 + ssq * r * r
+						scale = abs_x
+					} else {
+						r := abs_x / scale
+						ssq += r * r
+					}
+				}
+			}
+			if scale == 0.0 {
+				return 0.0
+			}
+			res := scale * math.sqrt(ssq)
+			if !math.is_finite(res) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite l2 distance')
+			}
+			return res
+		}
+		.cosine {
+			na := numeric.norm_l2(a, .reject) or { return map_numeric_err(err) }
+			nb := numeric.norm_l2(b, .reject) or { return map_numeric_err(err) }
+			if na == 0.0 || nb == 0.0 {
+				if m.zero_norm == .reject {
+					return errors.new_literal(err_zero_norm, .invalid_input, 'zero-norm vector in cosine metric')
+				}
+				return 2.0
+			}
+			dot := if m.fp_mode == .strict {
+				numeric.dot_compensated(a, b, .reject) or { return map_numeric_err(err) }
+			} else {
+				kernels.dot_f64(a, b, .approx, .reject) or { return map_kernels_err(err) }
+			}
+			mut cos_sim := (dot / na) / nb
+			if !math.is_finite(cos_sim) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite cosine similarity')
+			}
+			if cos_sim > 1.0 {
+				cos_sim = 1.0
+			} else if cos_sim < -1.0 {
+				cos_sim = -1.0
+			}
+			mut dist := 1.0 - cos_sim
+			if dist < 0.0 {
+				dist = 0.0
+			} else if dist > 2.0 {
+				dist = 2.0
+			}
+			return dist
+		}
+		.dot_product {
+			dot := if m.fp_mode == .strict {
+				numeric.dot_compensated(a, b, .reject) or { return map_numeric_err(err) }
+			} else {
+				kernels.dot_f64(a, b, .approx, .reject) or { return map_kernels_err(err) }
+			}
+			res := -dot
+			if !math.is_finite(res) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite dot product distance')
+			}
+			return res
+		}
+		.unset {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'metric kind is unset')
+		}
+	}
 }
 
 // normalize_into L2-normalizes src into dst without mutating dst on error, returning
@@ -156,7 +330,23 @@ pub fn normalize_into(src []f64, mut dst []f64, zero_norm ZeroNormPolicy) !f64 {
 	if src.len == 0 || src.len != dst.len {
 		return errors.new_literal(err_dim_mismatch, .invalid_input, 'normalize_into dimension mismatch')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	norm := numeric.norm_l2(src, .reject) or { return map_numeric_err(err) }
+	if !math.is_finite(norm) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite vector norm')
+	}
+	if norm == 0.0 {
+		if zero_norm == .reject {
+			return errors.new_literal(err_zero_norm, .invalid_input, 'cannot normalize zero-norm vector')
+		}
+		for i in 0 .. dst.len {
+			dst[i] = 0.0
+		}
+		return 0.0
+	}
+	for i in 0 .. src.len {
+		dst[i] = src[i] / norm
+	}
+	return norm
 }
 
 // Neighbor represents one retrieved vector ID and its distance to the query.
@@ -345,222 +535,32 @@ pub:
 	memory_limit_bytes u64
 }
 
+struct FlatState {
+mut:
+	cfg              FlatConfig
+	metric           Metric
+	index_id         u64
+	rev              u64
+	vectors          []f64
+	slot_ids         []VectorId
+	slot_cap         int
+	live_count       int
+	id_to_slot       hash.HashMap[u64, int]
+	live_bitmap      bitset.Bitmap
+	live_containers  hash.HashMap[u64, int]
+	budget           resources.Budget
+	active_lease     resources.Lease
+	has_active_lease bool
+	used_bytes       u64
+	closed           bool
+}
+
 // FlatIndex is a single-owner exact brute-force nearest-neighbor reference index.
 // Call destroy() idempotently under -gc none.
 pub struct FlatIndex {
 mut:
-	cfg         FlatConfig
-	closed      bool
+	state       &FlatState = unsafe { nil }
 	initialized bool
-}
-
-// new_flat_index validates cfg and constructs an empty exact FlatIndex.
-pub fn new_flat_index(cfg FlatConfig) !FlatIndex {
-	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// is_valid reports whether idx is initialized and not destroyed.
-pub fn (idx &FlatIndex) is_valid() bool {
-	return idx.initialized
-}
-
-// add strictly inserts a new vector under id, rejecting duplicates atomically.
-pub fn (mut idx FlatIndex) add(id VectorId, vec []f64) ! {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'flat index is uninitialized')
-	}
-	if idx.closed {
-		return errors.new_literal(err_closed, .closed, 'flat index is closed')
-	}
-	if id == 0 {
-		return errors.new_literal(err_invalid_id, .invalid_input, 'vector id must be non-zero')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// upsert inserts or atomically replaces the vector stored under id.
-pub fn (mut idx FlatIndex) upsert(id VectorId, vec []f64) ! {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'flat index is uninitialized')
-	}
-	if idx.closed {
-		return errors.new_literal(err_closed, .closed, 'flat index is closed')
-	}
-	if id == 0 {
-		return errors.new_literal(err_invalid_id, .invalid_input, 'vector id must be non-zero')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// prepare_add validates id/vec, capacity, and reserves memory budget without mutating live state.
-pub fn (mut idx FlatIndex) prepare_add(id VectorId, vec []f64) !PreparedVector {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'flat index is uninitialized')
-	}
-	if idx.closed {
-		return errors.new_literal(err_closed, .closed, 'flat index is closed')
-	}
-	if id == 0 {
-		return errors.new_literal(err_invalid_id, .invalid_input, 'vector id must be non-zero')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// prepare_upsert validates id/vec and reserves any delta memory budget without mutating live state.
-pub fn (mut idx FlatIndex) prepare_upsert(id VectorId, vec []f64) !PreparedVector {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'flat index is uninitialized')
-	}
-	if idx.closed {
-		return errors.new_literal(err_closed, .closed, 'flat index is closed')
-	}
-	if id == 0 {
-		return errors.new_literal(err_invalid_id, .invalid_input, 'vector id must be non-zero')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// commit_prepared publishes a matching PreparedVector staged on this FlatIndex.
-pub fn (mut idx FlatIndex) commit_prepared(mut p PreparedVector) ! {
-	if !idx.initialized || !p.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'flat index or prepared write is uninitialized')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// abort_prepared discards an uncommitted PreparedVector and releases its budget reservation.
-pub fn (mut idx FlatIndex) abort_prepared(mut p PreparedVector) {
-	p.destroy()
-}
-
-// remove deletes id if present, returning RemoveResult{ removed: true } when deleted.
-pub fn (mut idx FlatIndex) remove(id VectorId) !RemoveResult {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'flat index is uninitialized')
-	}
-	if idx.closed {
-		return errors.new_literal(err_closed, .closed, 'flat index is closed')
-	}
-	if id == 0 {
-		return errors.new_literal(err_invalid_id, .invalid_input, 'vector id must be non-zero')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// contains reports whether id is currently indexed.
-pub fn (idx &FlatIndex) contains(id VectorId) bool {
-	if !idx.initialized || idx.closed || id == 0 {
-		return false
-	}
-	return false
-}
-
-// get_vector_into copies the stored vector for id into dst without reallocating.
-pub fn (idx &FlatIndex) get_vector_into(id VectorId, mut dst []f64) ! {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'flat index is uninitialized')
-	}
-	if idx.closed {
-		return errors.new_literal(err_closed, .closed, 'flat index is closed')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// len returns the number of live vectors (0 if uninitialized).
-pub fn (idx &FlatIndex) len() int {
-	return 0
-}
-
-// dim returns the fixed vector dimension (0 if uninitialized).
-pub fn (idx &FlatIndex) dim() int {
-	if !idx.initialized {
-		return 0
-	}
-	return idx.cfg.dim
-}
-
-// stats returns descriptive counters and memory budget usage.
-pub fn (idx &FlatIndex) stats() FlatStats {
-	return FlatStats{}
-}
-
-// nearest returns the exact top-k nearest neighbors to query.
-pub fn (idx &FlatIndex) nearest(ctx &bctx.Context, query []f64, k int) !SearchResult {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'flat index is uninitialized')
-	}
-	if idx.closed {
-		return errors.new_literal(err_closed, .closed, 'flat index is closed')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// nearest_filtered returns the exact top-k nearest neighbors whose IDs belong to allow_ids.
-pub fn (idx &FlatIndex) nearest_filtered(ctx &bctx.Context, query []f64, k int, allow_ids &bitset.Bitmap) !SearchResult {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'flat index is uninitialized')
-	}
-	if idx.closed {
-		return errors.new_literal(err_closed, .closed, 'flat index is closed')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// nearest_into writes up to dst.len exact nearest neighbors into dst and returns count written.
-pub fn (idx &FlatIndex) nearest_into(ctx &bctx.Context, query []f64, mut dst []Neighbor) !int {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'flat index is uninitialized')
-	}
-	if idx.closed {
-		return errors.new_literal(err_closed, .closed, 'flat index is closed')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// encode_bytes serializes idx as a CRC32C-framed SVFL binary snapshot (caller owns returned []u8).
-pub fn (idx &FlatIndex) encode_bytes() ![]u8 {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'flat index is uninitialized')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// decode_flat_bytes validates and decodes an SVFL snapshot against cfg.
-pub fn decode_flat_bytes(raw []u8, cfg FlatConfig) !FlatIndex {
-	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// save_to_store persists idx to st under key at the specified durability tier, returning commit_ts.
-pub fn (idx &FlatIndex) save_to_store(ctx &bctx.Context, mut st storage.Store, key []u8, durability pages.DurabilityMode) !u64 {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'flat index is uninitialized')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// load_flat_from_store reads and validates an SVFL snapshot from st under key.
-pub fn load_flat_from_store(ctx &bctx.Context, mut st storage.Store, key []u8, cfg FlatConfig) !FlatIndex {
-	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// close marks idx closed; repeated calls are idempotent.
-pub fn (mut idx FlatIndex) close() ! {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'flat index is uninitialized')
-	}
-	idx.closed = true
-}
-
-// destroy releases all resources owned by idx. Strictly idempotent under -gc none.
-pub fn (mut idx FlatIndex) destroy() {
-	if !idx.initialized {
-		return
-	}
-	idx.closed = true
-	idx.initialized = false
 }
 
 // HnswConfig configures a thread-safe HNSW approximate nearest-neighbor index.
@@ -606,6 +606,9 @@ pub fn (c HnswConfig) validate() ! {
 		|| c.max_containers > 65536 || c.memory_budget_bytes == 0 {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'hnsw bounds out of range')
 	}
+	if c.max_slots > max_i32 || u64(c.m) * 2 > u64(max_i32) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'hnsw bounds exceed i32 wire limits')
+	}
 	max_elems := u64(max_int) / 8
 	if u64(c.max_slots) > max_elems / u64(c.dim) {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'hnsw vector slab size overflows int')
@@ -624,207 +627,118 @@ pub:
 	memory_limit_bytes u64
 }
 
+struct HnswState {
+mut:
+	mtx              &sync.Mutex = unsafe { nil }
+	refs             i64
+	closed           bool
+	cfg              HnswConfig
+	metric           Metric
+	index_id         u64
+	rev              u64
+	rng              random.Rng
+	budget           resources.Budget
+	active_lease     resources.Lease
+	has_active_lease bool
+	used_bytes       u64
+	vectors          []f64
+	slot_ids         []VectorId
+	slot_levels      []int
+	links            [][][]int
+	slot_cap         int
+	total_slots      int
+	live_count       int
+	tombstone_count  int
+	entry_slot       int
+	max_level        int
+	id_to_slot       hash.HashMap[u64, int]
+	live_ids         bitset.Bitmap
+	live_containers  hash.HashMap[u64, int]
+	slot_tombstones  bitset.Bitmap
+	tomb_containers  hash.HashMap[u64, int]
+	visited_marks    []u64
+	visited_gen      u64
+}
+
 // HnswIndex is a ref-counted, mutex-protected HNSW approximate nearest-neighbor index.
 // Shared closed state and mutex live in shared heap state; close() applies to all clones.
 // Use clone_handle() for concurrent worker threads and call destroy() on each handle.
 pub struct HnswIndex {
 mut:
-	cfg         HnswConfig
+	state       &HnswState = unsafe { nil }
 	initialized bool
 }
 
-// new_hnsw_index validates cfg and constructs an empty HnswIndex.
-pub fn new_hnsw_index(cfg HnswConfig) !HnswIndex {
-	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// clone_handle acquires an additional ref-counted handle for safe cross-thread sharing.
-pub fn (idx &HnswIndex) clone_handle() !HnswIndex {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// is_valid reports whether idx is initialized and not destroyed.
-pub fn (idx &HnswIndex) is_valid() bool {
-	return idx.initialized
-}
-
-// prepare_add validates id/vec, capacity, physical slots, and reserves memory budget without mutating state.
-pub fn (mut idx HnswIndex) prepare_add(id VectorId, vec []f64) !PreparedVector {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
-	}
-	if id == 0 {
-		return errors.new_literal(err_invalid_id, .invalid_input, 'vector id must be non-zero')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// prepare_upsert validates id/vec, slot capacity, and reserves delta budget without mutating state.
-pub fn (mut idx HnswIndex) prepare_upsert(id VectorId, vec []f64) !PreparedVector {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
-	}
-	if id == 0 {
-		return errors.new_literal(err_invalid_id, .invalid_input, 'vector id must be non-zero')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// commit_prepared publishes a matching PreparedVector staged on this HnswIndex.
-pub fn (mut idx HnswIndex) commit_prepared(mut p PreparedVector) ! {
-	if !idx.initialized || !p.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index or prepared write is uninitialized')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// abort_prepared discards an uncommitted PreparedVector and releases its budget reservation.
-pub fn (mut idx HnswIndex) abort_prepared(mut p PreparedVector) {
-	p.destroy()
-}
-
-// add strictly inserts a new live vector under id, rejecting duplicate live IDs atomically.
-pub fn (mut idx HnswIndex) add(id VectorId, vec []f64) ! {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
-	}
-	if id == 0 {
-		return errors.new_literal(err_invalid_id, .invalid_input, 'vector id must be non-zero')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// upsert inserts or atomically replaces id (tombstoning the old physical slot on replacement).
-pub fn (mut idx HnswIndex) upsert(id VectorId, vec []f64) ! {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
-	}
-	if id == 0 {
-		return errors.new_literal(err_invalid_id, .invalid_input, 'vector id must be non-zero')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// remove tombstones id's physical slot while preserving routing bridges, returning RemoveResult.
-pub fn (mut idx HnswIndex) remove(id VectorId) !RemoveResult {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
-	}
-	if id == 0 {
-		return errors.new_literal(err_invalid_id, .invalid_input, 'vector id must be non-zero')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// compact rebuilds the HNSW graph over live vectors only, reclaiming tombstoned slots and memory
-// budget leases, and returns the count of tombstones reclaimed.
-pub fn (mut idx HnswIndex) compact(ctx &bctx.Context) !int {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// contains reports whether id is currently live (not absent or tombstoned).
-pub fn (idx &HnswIndex) contains(id VectorId) bool {
-	if !idx.initialized || id == 0 {
-		return false
-	}
-	return false
-}
-
-// get_vector_into copies the stored vector for live id into dst without reallocating.
-pub fn (idx &HnswIndex) get_vector_into(id VectorId, mut dst []f64) ! {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// len returns the count of live (non-tombstoned) vectors.
-pub fn (idx &HnswIndex) len() int {
-	return 0
-}
-
-// tombstone_count returns the count of currently tombstoned slots pending compact().
-pub fn (idx &HnswIndex) tombstone_count() int {
-	return 0
-}
-
-// dim returns the fixed vector dimension.
-pub fn (idx &HnswIndex) dim() int {
-	if !idx.initialized {
-		return 0
-	}
-	return idx.cfg.dim
-}
-
-// stats returns descriptive HNSW graph and budget counters.
-pub fn (idx &HnswIndex) stats() HnswStats {
-	return HnswStats{}
-}
-
-// nearest performs approximate top-k HNSW search requiring opts.ef_search >= k.
-pub fn (idx &HnswIndex) nearest(ctx &bctx.Context, query []f64, k int, opts HnswSearchOptions) !SearchResult {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// nearest_filtered performs filtered approximate top-k HNSW search strictly restricted to allow_ids.
-pub fn (idx &HnswIndex) nearest_filtered(ctx &bctx.Context, query []f64, k int, allow_ids &bitset.Bitmap, opts HnswSearchOptions) !SearchResult {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// encode_bytes serializes idx as a CRC32C-framed SHNS snapshot (caller owns returned []u8).
-pub fn (idx &HnswIndex) encode_bytes() ![]u8 {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// decode_hnsw_bytes validates and decodes an SHNS snapshot against cfg.
-pub fn decode_hnsw_bytes(raw []u8, cfg HnswConfig) !HnswIndex {
-	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// save_to_store persists idx to st under key at durability, returning commit_ts.
-pub fn (idx &HnswIndex) save_to_store(ctx &bctx.Context, mut st storage.Store, key []u8, durability pages.DurabilityMode) !u64 {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// load_hnsw_from_store loads and validates an SHNS snapshot from st under key.
-pub fn load_hnsw_from_store(ctx &bctx.Context, mut st storage.Store, key []u8, cfg HnswConfig) !HnswIndex {
-	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// close marks the shared HNSW index state closed across all cloned handles; idempotent.
-pub fn (mut idx HnswIndex) close() ! {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
-	}
-}
-
-// destroy releases this handle's reference and underlying state on final release.
-pub fn (mut idx HnswIndex) destroy() {
-	if !idx.initialized {
+fn check_unique_prefix_ids(items []Neighbor, count int) ! {
+	if count <= 64 {
+		for i in 0 .. count {
+			if items[i].id == 0 {
+				return errors.new_literal(err_invalid_id, .invalid_input, 'neighbor id must be non-zero')
+			}
+			for j := i + 1; j < count; j++ {
+				if items[i].id == items[j].id {
+					return errors.new_literal(err_duplicate_id, .conflict, 'duplicate neighbor id in evaluation prefix')
+				}
+			}
+		}
 		return
 	}
-	idx.initialized = false
+	cap_pow2 := next_pow2_at_least_4(count * 2)
+	mut seen := hash.new_hash_set[u64](hash.HashMapConfig{
+		initial_cap:  cap_pow2
+		max_cap:      cap_pow2
+		max_load_num: 3
+		max_load_den: 4
+		seed:         hash.HashSeed{ k0: 0x123456789abcdef0, k1: 0x0fedcba987654321 }
+	}, hash.hash_u64_key, hash.eq_u64)!
+	defer {
+		seen.destroy()
+	}
+	for i in 0 .. count {
+		if items[i].id == 0 {
+			return errors.new_literal(err_invalid_id, .invalid_input, 'neighbor id must be non-zero')
+		}
+		inserted := seen.insert(u64(items[i].id))!
+		if !inserted {
+			return errors.new_literal(err_duplicate_id, .conflict, 'duplicate neighbor id in evaluation prefix')
+		}
+	}
+}
+
+fn count_prefix_hits(approx []Neighbor, approx_n int, exact []Neighbor, exact_n int) !int {
+	mut hits := 0
+	if exact_n <= 64 {
+		for i in 0 .. approx_n {
+			aid := approx[i].id
+			for j in 0 .. exact_n {
+				if aid == exact[j].id {
+					hits++
+					break
+				}
+			}
+		}
+		return hits
+	}
+	cap_pow2 := next_pow2_at_least_4(exact_n * 2)
+	mut exact_set := hash.new_hash_set[u64](hash.HashMapConfig{
+		initial_cap:  cap_pow2
+		max_cap:      cap_pow2
+		max_load_num: 3
+		max_load_den: 4
+		seed:         hash.HashSeed{ k0: 0x123456789abcdef0, k1: 0x0fedcba987654321 }
+	}, hash.hash_u64_key, hash.eq_u64)!
+	defer {
+		exact_set.destroy()
+	}
+	for j in 0 .. exact_n {
+		_ = exact_set.insert(u64(exact[j].id))!
+	}
+	for i in 0 .. approx_n {
+		if exact_set.contains(u64(approx[i].id)) {
+			hits++
+		}
+	}
+	return hits
 }
 
 // recall_at_k computes |approx[..min(k,len)] ∩ exact[..min(k,len)]| / min(k, exact.len).
@@ -833,8 +747,15 @@ pub fn recall_at_k(approx []Neighbor, exact []Neighbor, k int) !f64 {
 	if k < 1 {
 		return errors.new_literal(err_invalid_options, .invalid_input, 'k must be >= 1')
 	}
-	_ = math.is_nan(0.0)
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	approx_n := if approx.len < k { approx.len } else { k }
+	exact_n := if exact.len < k { exact.len } else { k }
+	check_unique_prefix_ids(approx, approx_n)!
+	check_unique_prefix_ids(exact, exact_n)!
+	if exact_n == 0 {
+		return 0.0
+	}
+	hits := count_prefix_hits(approx, approx_n, exact, exact_n)!
+	return f64(hits) / f64(exact_n)
 }
 
 // precision_at_k computes |approx[..min(k,len)] ∩ exact[..min(k,len)]| / k.
@@ -843,5 +764,241 @@ pub fn precision_at_k(approx []Neighbor, exact []Neighbor, k int) !f64 {
 	if k < 1 {
 		return errors.new_literal(err_invalid_options, .invalid_input, 'k must be >= 1')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	approx_n := if approx.len < k { approx.len } else { k }
+	exact_n := if exact.len < k { exact.len } else { k }
+	check_unique_prefix_ids(approx, approx_n)!
+	check_unique_prefix_ids(exact, exact_n)!
+	hits := count_prefix_hits(approx, approx_n, exact, exact_n)!
+	return f64(hits) / f64(k)
+}
+
+// ============================================================================
+// Shared internal helpers
+// ============================================================================
+
+struct VectorIdCounter {
+mut:
+	next u64 = 1
+}
+
+const vector_id_counter = VectorIdCounter{}
+
+fn next_vector_index_id() u64 {
+	ptr := unsafe { &u64(&vector_id_counter.next) }
+	return u64(stdatomic.add_u64(ptr, 1))
+}
+
+fn next_pow2_at_least_4(n int) int {
+	mut p := 4
+	for p < n && p < 1073741824 {
+		p *= 2
+	}
+	return p
+}
+
+fn check_ctx(ctx &bctx.Context) ! {
+	if ctx == unsafe { nil } || !ctx.is_initialized() {
+		return errors.new_literal(err_invalid_context, .invalid_input, 'invalid or uninitialized context')
+	}
+	ctx.check() or {
+		code := errors.code_of(err)
+		cat := errors.category_of(err)
+		errors.destroy_error(err)
+		if code == bctx.err_canceled || cat == .canceled {
+			return errors.new_literal(err_canceled, .canceled, 'operation canceled by context')
+		}
+		if code == bctx.err_deadline_exceeded || cat == .timeout {
+			return errors.new_literal(err_deadline_exceeded, .timeout, 'operation deadline exceeded')
+		}
+		return errors.new_literal(err_invalid_context, .invalid_input, 'invalid context state')
+	}
+}
+
+fn validate_vec(vec []f64, dim int) ! {
+	if vec.len == 0 || vec.len != dim {
+		return errors.new_literal(err_dim_mismatch, .invalid_input, 'vector dimension mismatch')
+	}
+	for v in vec {
+		if !math.is_finite(v) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite vector coordinate')
+		}
+	}
+}
+
+fn prepare_vec_into(src []f64, mut dst []f64, dim int, norm_pol NormalizeInputPolicy, zero_norm ZeroNormPolicy) ! {
+	validate_vec(src, dim)!
+	if norm_pol == .l2_normalize {
+		_ = normalize_into(src, mut dst, zero_norm)!
+		return
+	}
+	for i in 0 .. dim {
+		dst[i] = src[i]
+	}
+}
+
+fn alloc_budget(limit_bytes u64) !resources.Budget {
+	return resources.new_budget(resources.BudgetOptions{
+		limits:            resources.Limits{
+			soft: resources.finite_limit(limit_bytes)
+			hard: resources.finite_limit(limit_bytes)
+		}
+		max_active_leases: 64
+	}) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'failed to initialize memory budget')
+	}
+}
+
+fn new_container_map(max_containers int) !hash.HashMap[u64, int] {
+	max_pow2 := next_pow2_at_least_4(max_containers * 2)
+	init_pow2 := if max_pow2 < 16 { max_pow2 } else { 16 }
+	return hash.new_hash_map[u64, int](hash.HashMapConfig{
+		initial_cap:  init_pow2
+		max_cap:      max_pow2
+		max_load_num: 3
+		max_load_den: 4
+		seed:         hash.HashSeed{
+			k0: u64(0x6a09e667f3bcc908)
+			k1: u64(0xbb67ae8584caa73b)
+		}
+	}, hash.hash_u64_key, hash.eq_u64)
+}
+
+fn can_add_to_bitmap(bm &bitset.Bitmap, containers &hash.HashMap[u64, int], id u32, max_containers int) bool {
+	if bm.contains(id) {
+		return true
+	}
+	if bm.container_count() < max_containers {
+		return true
+	}
+	return containers.contains(u64(id >> 16))
+}
+
+fn record_bitmap_add(mut containers hash.HashMap[u64, int], id u32) ! {
+	key := u64(id >> 16)
+	cur := containers.get(key) or { 0 }
+	containers.set(key, cur + 1) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'bitmap container tracking capacity exceeded')
+	}
+}
+
+fn record_bitmap_remove(mut containers hash.HashMap[u64, int], id u32) {
+	key := u64(id >> 16)
+	if cur := containers.get(key) {
+		if cur <= 1 {
+			_ = containers.remove(key)
+		} else {
+			containers.set(key, cur - 1) or { errors.destroy_error(err) }
+		}
+	}
+}
+
+fn cmp_max_id_asc(a Neighbor, b Neighbor) int {
+	c := compare_neighbors(a, b, .id_asc) or {
+		errors.destroy_error(err)
+		return 0
+	}
+	return -c
+}
+
+fn cmp_max_id_desc(a Neighbor, b Neighbor) int {
+	c := compare_neighbors(a, b, .id_desc) or {
+		errors.destroy_error(err)
+		return 0
+	}
+	return -c
+}
+
+fn cmp_min_id_asc(a Neighbor, b Neighbor) int {
+	return compare_neighbors(a, b, .id_asc) or {
+		errors.destroy_error(err)
+		return 0
+	}
+}
+
+fn cmp_min_id_desc(a Neighbor, b Neighbor) int {
+	return compare_neighbors(a, b, .id_desc) or {
+		errors.destroy_error(err)
+		return 0
+	}
+}
+
+fn sort_neighbors_asc(mut arr []Neighbor, tie_break TieBreakPolicy) {
+	n := arr.len
+	if n <= 1 {
+		return
+	}
+	for i := 1; i < n; i++ {
+		key := arr[i]
+		mut j := i - 1
+		for j >= 0 {
+			c := compare_neighbors(arr[j], key, tie_break) or {
+				errors.destroy_error(err)
+				break
+			}
+			if c <= 0 {
+				break
+			}
+			arr[j + 1] = arr[j]
+			j--
+		}
+		arr[j + 1] = key
+	}
+}
+
+fn map_store_err(e IError) IError {
+	code := errors.code_of(e)
+	errors.destroy_error(e)
+	if code == storage.err_canceled {
+		return errors.new_literal(err_canceled, .canceled, 'storage operation canceled')
+	}
+	if code == storage.err_deadline_exceeded {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'storage operation deadline exceeded')
+	}
+	if code == storage.err_invalid_context {
+		return errors.new_literal(err_invalid_context, .invalid_input, 'invalid context for storage')
+	}
+	return errors.new_literal(err_storage_failed, .unavailable, 'underlying storage operation failed')
+}
+
+fn read_store_bytes(ctx &bctx.Context, mut st storage.Store, key []u8) ![]u8 {
+	check_ctx(ctx)!
+	mut tx := st.begin(ctx, storage.TxOptions{
+		access:     .read_only
+		isolation:  .snapshot_isolation
+		durability: .memory_only
+	}) or { return map_store_err(err) }
+	defer {
+		tx.destroy()
+	}
+	mut gr := tx.get(key) or { return map_store_err(err) }
+	defer {
+		gr.destroy()
+	}
+	if !gr.is_found() {
+		return errors.new_literal(err_not_found, .not_found, 'vector snapshot key not found in store')
+	}
+	view := gr.value_view()
+	mut out := []u8{len: view.len, cap: view.len}
+	for i in 0 .. view.len {
+		out[i] = view[i]
+	}
+	tx.rollback() or { errors.destroy_error(err) }
+	return out
+}
+
+fn write_store_bytes(ctx &bctx.Context, mut st storage.Store, key []u8, data []u8, durability pages.DurabilityMode) !u64 {
+	check_ctx(ctx)!
+	mut tx := st.begin(ctx, storage.TxOptions{
+		access:     .read_write
+		isolation:  .snapshot_isolation
+		durability: durability
+	}) or { return map_store_err(err) }
+	defer {
+		tx.destroy()
+	}
+	tx.put(key, data) or { return map_store_err(err) }
+	ts := tx.commit() or { return map_store_err(err) }
+	return ts
 }

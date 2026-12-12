@@ -3,7 +3,7 @@
 - **Import:** `import search.analyzer`
 - **V6 Atlas Surface:** `search` (tokenization / versioned analyzer)
 - **Internal Imports:** none (Layer 0)
-- **External / `vlib` Imports:** `base.errors`, `codec`, `codec.text`, `collections.hash`, `collections.text`, `kernels.bits`, `kernels.bytes`, `memory`
+- **External / `vlib` Imports:** `base.errors`, `codec`, `codec.text`, `collections.hash`, `collections.text`
 - **DRIFT Contract:** [`.drift/contracts/search-analyzer.toml`](../../.drift/contracts/search-analyzer.toml)
 
 ## 1. Responsibilities
@@ -106,9 +106,12 @@ pub fn (mut a Analyzer) destroy()
   `term_bytes || 0x00`, so `term_str` satisfies V's NUL-terminated `tos()`
   invariant); never free them directly, and do not use them after
   `ts.destroy()`.
-- `Analyzer` stores only scalar policy fields, an inline canonical locale
-  buffer, and owned interned stopwords — it never retains caller `stopwords`
-  or `locale` slices/strings.
+- `Analyzer` stores only scalar policy fields and owned interned stopwords —
+  it never retains caller `stopwords` or `locale` slices/strings.
+- `.turkic_lower` folds `'I'` + `U+0307` (NFD decomposed `'İ'`) and precomposed
+  `'İ'` to `'i'`, standalone `'I'` to `'ı'`, Turkish uppercase letters
+  `Ç/Ğ/Ö/Ş/Ü` to `ç/ğ/ö/ş/ü`, and ASCII `'A'..'Z'` to `'a'..'z'`, so `.nfc`
+  and `.nfd` agree on Turkish dotted-I inputs.
 - `TokenMeta.offset_start` and `offset_end` are byte offsets inside the
   **normalized** UTF-8 buffer. `analyze_into` writes into caller-supplied
   output buffers with zero per-token allocations (Unicode normalization modes

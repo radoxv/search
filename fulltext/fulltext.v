@@ -8,13 +8,13 @@ module fulltext
 
 import base.context as bctx
 import base.errors
+import base.resources
 import codec
 import collections.bitset
 import collections.hash
 import math
 import search.analyzer
-import storage
-import storage.pages
+import sync.stdatomic
 
 // Fixed binary framing constants for SFTS snapshots.
 pub const fulltext_magic = [u8(`S`), `F`, `T`, `S`]!
@@ -69,11 +69,24 @@ pub fn (l QueryLimits) validate() ! {
 	}
 }
 
+struct PreparedTerm {
+mut:
+	text      []u8
+	tf        int
+	positions []int
+}
+
 // PreparedDoc holds an analyzed, pre-validated, budget-reserved add/upsert staged for atomic commit.
 // Call destroy() idempotently if not committed.
 pub struct PreparedDoc {
 mut:
 	doc_id      DocId
+	doc_len     int
+	terms       []PreparedTerm
+	tags        [][]u8
+	lease       resources.Lease
+	has_lease   bool
+	new_bytes   u64
 	is_upsert   bool
 	index_id    u64
 	expected_rv u64
@@ -90,7 +103,42 @@ pub fn (mut p PreparedDoc) destroy() {
 	if !p.initialized {
 		return
 	}
+	if p.has_lease {
+		p.lease.close()
+		p.has_lease = false
+	}
+	for mut t in p.terms {
+		unsafe {
+			if t.text.cap > 0 {
+				t.text.free()
+			}
+			if t.positions.cap > 0 {
+				t.positions.free()
+			}
+		}
+	}
+	unsafe {
+		if p.terms.cap > 0 {
+			p.terms.free()
+		}
+	}
+	for mut tg in p.tags {
+		unsafe {
+			if tg.cap > 0 {
+				tg.free()
+			}
+		}
+	}
+	unsafe {
+		if p.tags.cap > 0 {
+			p.tags.free()
+		}
+	}
+	p.terms = []PreparedTerm{}
+	p.tags = [][]u8{}
 	p.doc_id = 0
+	p.doc_len = 0
+	p.new_bytes = 0
 	p.index_id = 0
 	p.expected_rv = 0
 	p.initialized = false
@@ -195,7 +243,25 @@ pub fn (r Ranker) idf(doc_freq int, total_docs int) !f64 {
 	if !r.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'ranker is uninitialized')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if total_docs <= 0 || doc_freq < 0 || doc_freq > total_docs {
+		return errors.new_literal(err_invalid_query, .invalid_input, 'invalid doc_freq or total_docs for idf')
+	}
+	if doc_freq == 0 {
+		return 0.0
+	}
+	n := f64(total_docs)
+	df := f64(doc_freq)
+	return match r.params.idf_mode {
+		.lucene_non_negative {
+			math.log(1.0 + (n - df + 0.5) / (df + 0.5))
+		}
+		.robertson_classic {
+			math.log((n - df + 0.5) / (df + 0.5))
+		}
+		.unset {
+			return errors.new_literal(err_uninitialized, .invalid_input, 'ranker idf_mode is unset')
+		}
+	}
 }
 
 // score_term computes the exact Okapi BM25 contribution of one term in one document.
@@ -203,7 +269,32 @@ pub fn (r Ranker) score_term(term_freq int, doc_len int, avg_doc_len f64, doc_fr
 	if !r.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'ranker is uninitialized')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if term_freq < 0 || doc_len < 0 || total_docs <= 0 || doc_freq < 0 || doc_freq > total_docs
+		|| !math.is_finite(avg_doc_len) || avg_doc_len < 0.0 {
+		return errors.new_literal(err_invalid_query, .invalid_input, 'invalid bm25 score_term arguments')
+	}
+	if term_freq == 0 || doc_freq == 0 {
+		return 0.0
+	}
+	if avg_doc_len <= 0.0 {
+		return errors.new_literal(err_invalid_query, .invalid_input, 'avg_doc_len must be > 0 when term_freq > 0')
+	}
+	idf_val := r.idf(doc_freq, total_docs)!
+	tf := f64(term_freq)
+	dl := f64(doc_len)
+	k1 := r.params.k1
+	b := r.params.b
+	dl_norm := 1.0 - b + b * dl / avg_doc_len
+	mut score := 0.0
+	if k1 > 1.0 {
+		score = idf_val * (tf * (1.0 + 1.0 / k1)) / (tf / k1 + dl_norm)
+	} else {
+		score = idf_val * (tf * (k1 + 1.0)) / (tf + k1 * dl_norm)
+	}
+	if !math.is_finite(score) {
+		return errors.new_literal(err_invalid_query, .invalid_input, 'non-finite bm25 score')
+	}
+	return score
 }
 
 // compare_hits defines a checked total order (-1, 0, 1): higher score first, -0.0 == +0.0
@@ -265,7 +356,7 @@ pub:
 
 // validate checks every IndexConfig sub-config, policy enum, checksum (.crc32c), and bound.
 pub fn (c IndexConfig) validate() ! {
-	c.analyzer.validate()!
+	c.analyzer.validate() or { return map_analyzer_err(err) }
 	c.bm25.validate()!
 	c.query_limits.validate()!
 	if c.positions == .unset || c.tie_break == .unset || c.checksum == .unset {
@@ -419,48 +510,33 @@ mut:
 
 // term_query constructs a leaf term query bounded by limits (analyzed at search time).
 pub fn term_query(raw_term string, limits QueryLimits) !Query {
-	limits.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	return make_leaf_query(.term_q, raw_term, limits)
 }
 
 // phrase_query constructs an exact ordered phrase query bounded by limits
 // (requires PositionsPolicy.with_positions at search time).
 pub fn phrase_query(raw_phrase string, limits QueryLimits) !Query {
-	limits.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	return make_leaf_query(.phrase_q, raw_phrase, limits)
 }
 
 // tag_query constructs an exact Roaring bitmap tag-filter query bounded by limits.
 pub fn tag_query(tag string, limits QueryLimits) !Query {
-	limits.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	return make_leaf_query(.tag_q, tag, limits)
 }
 
 // and_query returns a new owned Query intersecting q and other within limits without mutating operands.
 pub fn (q &Query) and_query(other &Query, limits QueryLimits) !Query {
-	limits.validate()!
-	if !q.initialized || !other.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'query is uninitialized')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	return combine_queries(q, other, .and_q, limits)
 }
 
 // or_query returns a new owned Query uniting q and other within limits without mutating operands.
 pub fn (q &Query) or_query(other &Query, limits QueryLimits) !Query {
-	limits.validate()!
-	if !q.initialized || !other.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'query is uninitialized')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	return combine_queries(q, other, .or_q, limits)
 }
 
 // not_query returns a new owned Query computing set difference (q AND NOT exclude) within limits.
 pub fn (q &Query) not_query(exclude &Query, limits QueryLimits) !Query {
-	limits.validate()!
-	if !q.initialized || !exclude.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'query is uninitialized')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	return combine_queries(q, exclude, .not_q, limits)
 }
 
 // is_valid reports whether q is initialized and not destroyed.
@@ -503,6 +579,7 @@ pub fn (mut q Query) destroy() {
 // Call destroy() idempotently under -gc none.
 pub struct Snapshot {
 mut:
+	data        FullTextData
 	rev         u64
 	initialized bool
 }
@@ -522,17 +599,26 @@ pub fn (s &Snapshot) revision() u64 {
 
 // doc_count returns the number of documents captured in s.
 pub fn (s &Snapshot) doc_count() int {
-	return 0
+	if !s.initialized {
+		return 0
+	}
+	return s.data.live_doc_count
 }
 
 // term_count returns the number of distinct terms captured in s.
 pub fn (s &Snapshot) term_count() int {
-	return 0
+	if !s.initialized {
+		return 0
+	}
+	return s.data.live_term_count
 }
 
 // contains reports whether doc_id existed in s.
 pub fn (s &Snapshot) contains(doc_id DocId) bool {
-	return false
+	if !s.initialized || doc_id == 0 {
+		return false
+	}
+	return s.data.live_docs.contains(u32(doc_id))
 }
 
 // search evaluates a structured Query against this immutable Snapshot.
@@ -540,7 +626,7 @@ pub fn (s &Snapshot) search(ctx &bctx.Context, q &Query, opts SearchOptions) !Se
 	if !s.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'snapshot is uninitialized')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	return s.data.search_query_data(ctx, q, opts, s.rev)
 }
 
 // search_text analyzes raw_query with mode and evaluates it against this immutable Snapshot.
@@ -548,7 +634,23 @@ pub fn (s &Snapshot) search_text(ctx &bctx.Context, raw_query string, mode Multi
 	if !s.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'snapshot is uninitialized')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	return s.data.search_text_data(ctx, raw_query, mode, opts, s.rev)
+}
+
+fn check_allow_ids(allow_ids &bitset.Bitmap) ! {
+	if allow_ids == unsafe { nil } || !allow_ids.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'allow_ids bitmap is uninitialized')
+	}
+}
+
+// search_text_filtered analyzes raw_query once, combines terms according to mode,
+// restricts matching documents to allow_ids BEFORE top-k selection, and returns BM25 hits.
+pub fn (s &Snapshot) search_text_filtered(ctx &bctx.Context, raw_query string, mode MultiTermMode, allow_ids &bitset.Bitmap, opts SearchOptions) !SearchResult {
+	if !s.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'snapshot is uninitialized')
+	}
+	check_allow_ids(allow_ids)!
+	return s.data.search_text_filtered_data(ctx, raw_query, mode, allow_ids, opts, s.rev)
 }
 
 // destroy releases all resources owned by s. Strictly idempotent under -gc none.
@@ -556,6 +658,7 @@ pub fn (mut s Snapshot) destroy() {
 	if !s.initialized {
 		return
 	}
+	free_fulltext_data(mut s.data)
 	s.rev = 0
 	s.initialized = false
 }
@@ -565,56 +668,79 @@ pub fn (mut s Snapshot) destroy() {
 // Use clone_handle() for concurrent threads and call destroy() on every handle.
 pub struct Index {
 mut:
+	state       &FullTextState = unsafe { nil }
 	initialized bool
 }
 
 // new_index validates cfg and constructs an empty fulltext.Index.
 pub fn new_index(cfg IndexConfig) !Index {
-	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	st := new_fulltext_state(cfg)!
+	return Index{
+		state:       st
+		initialized: true
+	}
 }
 
 // clone_handle acquires an additional ref-counted handle for safe cross-thread sharing.
 pub fn (idx &Index) clone_handle() !Index {
-	if !idx.initialized {
+	if !idx.initialized || idx.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'index is uninitialized')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	_ = stdatomic.add_i64(&idx.state.refs, 1)
+	return Index{
+		state:       idx.state
+		initialized: true
+	}
 }
 
 // is_valid reports whether idx is initialized and not destroyed.
 pub fn (idx &Index) is_valid() bool {
-	return idx.initialized
+	return idx.initialized && idx.state != unsafe { nil }
 }
 
 // prepare_add validates doc, runs analysis, checks limits, and reserves delta budget without mutating state.
 pub fn (mut idx Index) prepare_add(doc Document) !PreparedDoc {
-	if !idx.initialized {
+	if !idx.initialized || idx.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'index is uninitialized')
 	}
 	if doc.id == 0 {
 		return errors.new_literal(err_invalid_doc_id, .invalid_input, 'doc_id must be non-zero')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	return prepare_doc_locked(mut st, doc, false)
 }
 
 // prepare_upsert validates doc, runs analysis, checks net limits, and reserves delta budget without mutating state.
 pub fn (mut idx Index) prepare_upsert(doc Document) !PreparedDoc {
-	if !idx.initialized {
+	if !idx.initialized || idx.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'index is uninitialized')
 	}
 	if doc.id == 0 {
 		return errors.new_literal(err_invalid_doc_id, .invalid_input, 'doc_id must be non-zero')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	return prepare_doc_locked(mut st, doc, true)
 }
 
 // commit_prepared publishes a matching PreparedDoc staged on this Index.
 pub fn (mut idx Index) commit_prepared(mut p PreparedDoc) ! {
-	if !idx.initialized || !p.initialized {
+	if !idx.initialized || idx.state == unsafe { nil } || !p.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'index or prepared doc is uninitialized')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	commit_prepared_locked(mut st, mut p)!
 }
 
 // abort_prepared discards an uncommitted PreparedDoc and releases its budget reservation.
@@ -624,146 +750,326 @@ pub fn (mut idx Index) abort_prepared(mut p PreparedDoc) {
 
 // add strictly inserts doc, failing atomically with err_duplicate_doc if doc.id exists.
 pub fn (mut idx Index) add(doc Document) ! {
-	if !idx.initialized {
+	if !idx.initialized || idx.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'index is uninitialized')
 	}
 	if doc.id == 0 {
 		return errors.new_literal(err_invalid_doc_id, .invalid_input, 'doc_id must be non-zero')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	mut p := prepare_doc_locked(mut st, doc, false)!
+	defer {
+		p.destroy()
+	}
+	commit_prepared_locked(mut st, mut p)!
 }
 
 // upsert inserts or atomically replaces doc, preserving previous postings on error.
 pub fn (mut idx Index) upsert(doc Document) ! {
-	if !idx.initialized {
+	if !idx.initialized || idx.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'index is uninitialized')
 	}
 	if doc.id == 0 {
 		return errors.new_literal(err_invalid_doc_id, .invalid_input, 'doc_id must be non-zero')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	mut p := prepare_doc_locked(mut st, doc, true)!
+	defer {
+		p.destroy()
+	}
+	commit_prepared_locked(mut st, mut p)!
 }
 
 // remove deletes doc_id and updates postings/stats, returning RemoveResult{ removed: true } if existed.
 pub fn (mut idx Index) remove(doc_id DocId) !RemoveResult {
-	if !idx.initialized {
+	if !idx.initialized || idx.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'index is uninitialized')
 	}
 	if doc_id == 0 {
 		return errors.new_literal(err_invalid_doc_id, .invalid_input, 'doc_id must be non-zero')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'index is closed')
+	}
+	if !st.data.doc_map.contains(u64(doc_id)) {
+		return RemoveResult{
+			removed: false
+		}
+	}
+	remove_doc_locked(mut st.data, doc_id)
+	sync_active_lease_locked(mut st.data, st.data.used_bytes)!
+	st.rev++
+	return RemoveResult{
+		removed: true
+	}
 }
 
 // contains reports whether doc_id is currently indexed.
 pub fn (idx &Index) contains(doc_id DocId) bool {
-	return false
+	if !idx.initialized || idx.state == unsafe { nil } || doc_id == 0 {
+		return false
+	}
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	return st.data.live_docs.contains(u32(doc_id))
 }
 
 // doc_count returns the count of indexed documents.
 pub fn (idx &Index) doc_count() int {
-	return 0
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return 0
+	}
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	return st.data.live_doc_count
 }
 
 // term_count returns the count of distinct live terms.
 pub fn (idx &Index) term_count() int {
-	return 0
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return 0
+	}
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	return st.data.live_term_count
 }
 
 // revision returns the monotonic mutation counter.
 pub fn (idx &Index) revision() u64 {
-	return 0
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return 0
+	}
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	return st.rev
 }
 
 // analyzer_fingerprint returns the canonical u64 fingerprint of the index's Analyzer.
 pub fn (idx &Index) analyzer_fingerprint() u64 {
-	return 0
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return 0
+	}
+	return idx.state.az_fp
 }
 
 // stats returns descriptive index counts, average length, revision, and memory usage.
 pub fn (idx &Index) stats() IndexStats {
-	return IndexStats{}
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return IndexStats{}
+	}
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	d := &st.data
+	avg := if d.live_doc_count > 0 { f64(d.total_tokens) / f64(d.live_doc_count) } else { 0.0 }
+	return IndexStats{
+		doc_count:          d.live_doc_count
+		term_count:         d.live_term_count
+		tag_count:          d.live_tag_count
+		total_tokens:       d.total_tokens
+		avg_doc_len:        avg
+		revision:           st.rev
+		memory_used_bytes:  d.budget.used()
+		memory_limit_bytes: d.memory_budget_bytes
+	}
 }
 
 // posting_bitmap returns an owned Roaring Bitmap clone of DocIds containing raw_term.
 pub fn (idx &Index) posting_bitmap(raw_term string) !bitset.Bitmap {
-	if !idx.initialized {
+	if !idx.initialized || idx.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'index is uninitialized')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	validate_utf8_str(raw_term)!
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'index is closed')
+	}
+	mut ts := st.data.az.analyze(raw_term) or { return map_analyzer_err(err) }
+	defer {
+		ts.destroy()
+	}
+	if ts.len() == 0 {
+		return bitset.new_bitmap(bitset.BitmapConfig{
+			max_containers: st.data.max_containers
+		})
+	}
+	t0 := st.data.find_term_index_bytes(ts.term_bytes(0)!)
+	if t0 < 0 {
+		return bitset.new_bitmap(bitset.BitmapConfig{
+			max_containers: st.data.max_containers
+		})
+	}
+	mut bm := clone_bitmap(&st.data.terms[t0].doc_bitmap, st.data.max_containers)!
+	for i := 1; i < ts.len(); i++ {
+		ti := st.data.find_term_index_bytes(ts.term_bytes(i)!)
+		if ti < 0 {
+			bm.destroy()
+			return bitset.new_bitmap(bitset.BitmapConfig{
+				max_containers: st.data.max_containers
+			})
+		}
+		bitmap_intersect_mut(mut bm, &st.data.terms[ti].doc_bitmap) or {
+			bm.destroy()
+			return err
+		}
+	}
+	return bm
 }
 
 // tag_bitmap returns an owned Roaring Bitmap clone of DocIds tagged with exact tag.
 pub fn (idx &Index) tag_bitmap(tag string) !bitset.Bitmap {
-	if !idx.initialized {
+	if !idx.initialized || idx.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'index is uninitialized')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	validate_utf8_str(tag)!
+	if tag == '' {
+		return errors.new_literal(err_invalid_query, .invalid_input, 'tag must not be empty')
+	}
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'index is closed')
+	}
+	tb := unsafe { tag.str.vbytes(tag.len) }
+	t_idx := st.data.find_tag_index_bytes(tb)
+	if t_idx < 0 {
+		return bitset.new_bitmap(bitset.BitmapConfig{
+			max_containers: st.data.max_containers
+		})
+	}
+	return clone_bitmap(&st.data.tags[t_idx].doc_bitmap, st.data.max_containers)
 }
 
 // search evaluates a structured Query and returns ranked BM25 SearchHits.
 pub fn (idx &Index) search(ctx &bctx.Context, q &Query, opts SearchOptions) !SearchResult {
-	if !idx.initialized {
+	if !idx.initialized || idx.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'index is uninitialized')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	check_ctx(ctx)!
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'index is closed')
+	}
+	return st.data.search_query_data(ctx, q, opts, st.rev)
 }
 
 // search_text analyzes raw_query, combines terms according to mode, and returns BM25 hits.
 pub fn (idx &Index) search_text(ctx &bctx.Context, raw_query string, mode MultiTermMode, opts SearchOptions) !SearchResult {
-	if !idx.initialized {
+	if !idx.initialized || idx.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'index is uninitialized')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	check_ctx(ctx)!
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'index is closed')
+	}
+	return st.data.search_text_data(ctx, raw_query, mode, opts, st.rev)
+}
+
+// search_text_filtered analyzes raw_query once, combines terms according to mode,
+// restricts matching documents to allow_ids BEFORE top-k selection, and returns BM25 hits.
+pub fn (idx &Index) search_text_filtered(ctx &bctx.Context, raw_query string, mode MultiTermMode, allow_ids &bitset.Bitmap, opts SearchOptions) !SearchResult {
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'index is uninitialized')
+	}
+	check_allow_ids(allow_ids)!
+	check_ctx(ctx)!
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'index is closed')
+	}
+	return st.data.search_text_filtered_data(ctx, raw_query, mode, allow_ids, opts, st.rev)
 }
 
 // snapshot captures an isolated immutable Snapshot of the current index revision.
 pub fn (idx &Index) snapshot() !Snapshot {
-	if !idx.initialized {
+	if !idx.initialized || idx.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'index is uninitialized')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// encode_bytes serializes idx as a CRC32C-framed SFTS payload (caller owns returned []u8).
-pub fn (idx &Index) encode_bytes() ![]u8 {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'index is uninitialized')
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// decode_bytes validates SFTS framing, checksum, and analyzer fingerprint parity against cfg.
-pub fn decode_bytes(raw []u8, cfg IndexConfig) !Index {
-	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// save_to_store persists idx into st under key at durability, returning commit_ts.
-pub fn (idx &Index) save_to_store(ctx &bctx.Context, mut st storage.Store, key []u8, durability pages.DurabilityMode) !u64 {
-	if !idx.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'index is uninitialized')
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'index is closed')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
-}
-
-// load_from_store loads and validates an SFTS snapshot from st under key against cfg.
-pub fn load_from_store(ctx &bctx.Context, mut st storage.Store, key []u8, cfg IndexConfig) !Index {
-	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	snap_data := clone_fulltext_data(&st.data, st.owned_az_cfg)!
+	return Snapshot{
+		data:        snap_data
+		rev:         st.rev
+		initialized: true
+	}
 }
 
 // close marks the shared index state closed across all cloned handles; idempotent.
 pub fn (mut idx Index) close() ! {
-	if !idx.initialized {
+	if !idx.initialized || idx.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'index is uninitialized')
 	}
+	mut st := idx.state
+	st.mtx.lock()
+	st.closed = true
+	st.mtx.unlock()
 }
 
 // destroy releases this handle's reference and underlying index state on final release.
 pub fn (mut idx Index) destroy() {
-	if !idx.initialized {
+	if !idx.initialized || idx.state == unsafe { nil } {
 		return
 	}
+	mut st := idx.state
+	idx.state = unsafe { nil }
 	idx.initialized = false
+	rem := stdatomic.sub_i64(&st.refs, 1)
+	if rem != 0 {
+		return
+	}
+	free_fulltext_state(mut st)
 }

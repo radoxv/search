@@ -1,0 +1,1468 @@
+module vector
+
+import base.context as bctx
+import base.errors
+import base.resources
+import collections.bitset
+import collections.hash
+import collections.tree
+import kernels.random
+import math
+import sync
+import sync.stdatomic
+
+struct SlotCand {
+	slot int
+	dist f64
+	id   VectorId
+}
+
+fn cmp_slot_min_asc(a SlotCand, b SlotCand) int {
+	if a.dist < b.dist {
+		return -1
+	}
+	if a.dist > b.dist {
+		return 1
+	}
+	if a.id == b.id {
+		return 0
+	}
+	return if a.id < b.id { -1 } else { 1 }
+}
+
+fn cmp_slot_min_desc(a SlotCand, b SlotCand) int {
+	if a.dist < b.dist {
+		return -1
+	}
+	if a.dist > b.dist {
+		return 1
+	}
+	if a.id == b.id {
+		return 0
+	}
+	return if a.id > b.id { -1 } else { 1 }
+}
+
+fn cmp_slot_max_asc(a SlotCand, b SlotCand) int {
+	return -cmp_slot_min_asc(a, b)
+}
+
+fn cmp_slot_max_desc(a SlotCand, b SlotCand) int {
+	return -cmp_slot_min_desc(a, b)
+}
+
+fn sort_slot_cands_asc(mut arr []SlotCand, tie_break TieBreakPolicy) {
+	n := arr.len
+	if n <= 1 {
+		return
+	}
+	for i := 1; i < n; i++ {
+		key := arr[i]
+		mut j := i - 1
+		for j >= 0 {
+			c := if tie_break == .id_asc {
+				cmp_slot_min_asc(arr[j], key)
+			} else {
+				cmp_slot_min_desc(arr[j], key)
+			}
+			if c <= 0 {
+				break
+			}
+			arr[j + 1] = arr[j]
+			j--
+		}
+		arr[j + 1] = key
+	}
+}
+
+fn hnsw_entry_bytes(dim int, m int) u64 {
+	return u64(dim) * u64(8) + u64(m) * u64(16) + u64(32)
+}
+
+fn alloc_hnsw_links_for_slot(lvl int, m int) [][]int {
+	mut layers := [][]int{len: lvl + 1, cap: lvl + 1}
+	unsafe {
+		layers.flags.set(.noslices)
+	}
+	for l in 0 .. lvl + 1 {
+		m_max := if l == 0 { m * 2 } else { m }
+		cap_l := m_max + 2
+		mut adj := []int{cap: cap_l}
+		unsafe {
+			adj.flags.set(.noslices)
+		}
+		layers[l] = adj
+	}
+	return layers
+}
+
+fn free_hnsw_links_range(mut links [][][]int, count int) {
+	for s in 0 .. count {
+		for l in 0 .. links[s].len {
+			unsafe {
+				if links[s][l].cap > 0 {
+					links[s][l].free()
+				}
+			}
+		}
+		unsafe {
+			if links[s].cap > 0 {
+				links[s].free()
+			}
+		}
+	}
+	unsafe {
+		if links.cap > 0 {
+			links.free()
+		}
+	}
+}
+
+fn new_hnsw_state(cfg HnswConfig) !&HnswState {
+	cfg.validate()!
+	metric := Metric{
+		kind:      cfg.metric
+		fp_mode:   cfg.fp_mode
+		zero_norm: cfg.zero_norm
+	}
+	metric.validate()!
+	rng := random.seeded(cfg.seed, cfg.rng_algo) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid hnsw rng config')
+	}
+	max_pow2 := next_pow2_at_least_4(cfg.max_vectors * 2)
+	init_pow2 := if max_pow2 < 16 { max_pow2 } else { 16 }
+	mut id_to_slot := hash.new_hash_map[u64, int](hash.HashMapConfig{
+		initial_cap:  init_pow2
+		max_cap:      max_pow2
+		max_load_num: 3
+		max_load_den: 4
+		seed:         hash.HashSeed{
+			k0: u64(0x243f6a8885a308d3)
+			k1: u64(0x13198a2e03707344)
+		}
+	}, hash.hash_u64_key, hash.eq_u64)!
+	mut live_ids := bitset.new_bitmap(bitset.BitmapConfig{
+		max_containers: cfg.max_containers
+	}) or {
+		id_to_slot.destroy()
+		return err
+	}
+	mut live_containers := new_container_map(cfg.max_containers) or {
+		live_ids.destroy()
+		id_to_slot.destroy()
+		return err
+	}
+	mut slot_tombstones := bitset.new_bitmap(bitset.BitmapConfig{
+		max_containers: cfg.max_containers
+	}) or {
+		live_containers.destroy()
+		live_ids.destroy()
+		id_to_slot.destroy()
+		return err
+	}
+	mut tomb_containers := new_container_map(cfg.max_containers) or {
+		slot_tombstones.destroy()
+		live_containers.destroy()
+		live_ids.destroy()
+		id_to_slot.destroy()
+		return err
+	}
+	mut budget := alloc_budget(cfg.memory_budget_bytes) or {
+		tomb_containers.destroy()
+		slot_tombstones.destroy()
+		live_containers.destroy()
+		live_ids.destroy()
+		id_to_slot.destroy()
+		return err
+	}
+	mut mtx := sync.new_mutex()
+	return &HnswState{
+		mtx:              mtx
+		refs:             1
+		closed:           false
+		cfg:              cfg
+		metric:           metric
+		index_id:         next_vector_index_id()
+		rev:              1
+		rng:              rng
+		budget:           budget
+		has_active_lease: false
+		used_bytes:       0
+		vectors:          []f64{}
+		slot_ids:         []VectorId{}
+		slot_levels:      []int{}
+		links:            [][][]int{}
+		slot_cap:         0
+		total_slots:      0
+		live_count:       0
+		tombstone_count:  0
+		entry_slot:       -1
+		max_level:        -1
+		id_to_slot:       id_to_slot
+		live_ids:         live_ids
+		live_containers:  live_containers
+		slot_tombstones:  slot_tombstones
+		tomb_containers:  tomb_containers
+		visited_marks:    []u64{}
+		visited_gen:      0
+	}
+}
+
+fn free_hnsw_state(mut st HnswState) {
+	if st.has_active_lease {
+		st.active_lease.close()
+		st.has_active_lease = false
+	}
+	free_hnsw_links_range(mut st.links, st.total_slots)
+	unsafe {
+		if st.vectors.cap > 0 {
+			st.vectors.free()
+		}
+		if st.slot_ids.cap > 0 {
+			st.slot_ids.free()
+		}
+		if st.slot_levels.cap > 0 {
+			st.slot_levels.free()
+		}
+		if st.visited_marks.cap > 0 {
+			st.visited_marks.free()
+		}
+	}
+	st.id_to_slot.destroy()
+	st.live_ids.destroy()
+	st.live_containers.destroy()
+	st.slot_tombstones.destroy()
+	st.tomb_containers.destroy()
+	st.budget.destroy()
+	st.mtx.destroy()
+	unsafe {
+		free(st.mtx)
+		free(st)
+	}
+}
+
+// new_hnsw_index validates cfg and constructs an empty HnswIndex.
+pub fn new_hnsw_index(cfg HnswConfig) !HnswIndex {
+	st := new_hnsw_state(cfg)!
+	return HnswIndex{
+		state:       st
+		initialized: true
+	}
+}
+
+// clone_handle acquires an additional ref-counted handle for safe cross-thread sharing.
+pub fn (idx &HnswIndex) clone_handle() !HnswIndex {
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
+	}
+	_ = stdatomic.add_i64(&idx.state.refs, 1)
+	return HnswIndex{
+		state:       idx.state
+		initialized: true
+	}
+}
+
+// is_valid reports whether idx is initialized and not destroyed.
+pub fn (idx &HnswIndex) is_valid() bool {
+	return idx.initialized && idx.state != unsafe { nil }
+}
+
+fn (mut st HnswState) ensure_slot_cap(needed int) ! {
+	if needed <= st.slot_cap {
+		return
+	}
+	mut new_cap := if st.slot_cap == 0 { 16 } else { st.slot_cap * 2 }
+	if new_cap < needed {
+		new_cap = needed
+	}
+	if new_cap > st.cfg.max_slots {
+		new_cap = st.cfg.max_slots
+	}
+	if new_cap < needed {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'hnsw max_slots exceeded')
+	}
+	dim := st.cfg.dim
+	mut new_vecs := []f64{len: new_cap * dim, cap: new_cap * dim}
+	mut new_ids := []VectorId{len: new_cap, cap: new_cap}
+	mut new_lvls := []int{len: new_cap, cap: new_cap}
+	mut new_links := [][][]int{len: new_cap, cap: new_cap}
+	mut new_vis := []u64{len: new_cap, cap: new_cap}
+	unsafe {
+		new_links.flags.set(.noslices)
+	}
+	if st.total_slots > 0 {
+		vec_elems := st.total_slots * dim
+		for i in 0 .. vec_elems {
+			new_vecs[i] = st.vectors[i]
+		}
+		for i in 0 .. st.total_slots {
+			new_ids[i] = st.slot_ids[i]
+			new_lvls[i] = st.slot_levels[i]
+			new_links[i] = st.links[i]
+			new_vis[i] = st.visited_marks[i]
+		}
+	}
+	unsafe {
+		if st.vectors.cap > 0 {
+			st.vectors.free()
+		}
+		if st.slot_ids.cap > 0 {
+			st.slot_ids.free()
+		}
+		if st.slot_levels.cap > 0 {
+			st.slot_levels.free()
+		}
+		if st.links.cap > 0 {
+			st.links.free()
+		}
+		if st.visited_marks.cap > 0 {
+			st.visited_marks.free()
+		}
+	}
+	st.vectors = new_vecs
+	st.slot_ids = new_ids
+	st.slot_levels = new_lvls
+	st.links = new_links
+	st.visited_marks = new_vis
+	st.slot_cap = new_cap
+}
+
+fn (mut st HnswState) update_aggregate_lease(new_used u64) ! {
+	if new_used == st.used_bytes {
+		return
+	}
+	if st.has_active_lease {
+		st.active_lease.close()
+		st.has_active_lease = false
+	}
+	if new_used > 0 {
+		st.active_lease = st.budget.acquire(new_used) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'hnsw memory_budget_bytes exceeded')
+		}
+		st.has_active_lease = true
+	}
+	st.used_bytes = new_used
+}
+
+fn (mut st HnswState) next_visited_gen() u64 {
+	if st.visited_gen == max_u64 {
+		for i in 0 .. st.visited_marks.len {
+			st.visited_marks[i] = 0
+		}
+		st.visited_gen = 1
+		return 1
+	}
+	st.visited_gen++
+	return st.visited_gen
+}
+
+fn (st &HnswState) slot_dist(qvec []f64, slot int) !f64 {
+	dim := st.cfg.dim
+	base := slot * dim
+	return st.metric.distance(qvec, st.vectors[base..base + dim])
+}
+
+fn (st &HnswState) pair_dist(s1 int, s2 int) !f64 {
+	dim := st.cfg.dim
+	b1 := s1 * dim
+	b2 := s2 * dim
+	return st.metric.distance(st.vectors[b1..b1 + dim], st.vectors[b2..b2 + dim])
+}
+
+fn (mut st HnswState) sample_level() !int {
+	if st.cfg.max_levels <= 1 {
+		return 0
+	}
+	u := st.rng.next_f64_unit() or {
+		errors.destroy_error(err)
+		return 0
+	}
+	clamped := if u < 1e-15 { 1e-15 } else { u }
+	m_l := 1.0 / math.log(f64(st.cfg.m))
+	mut lvl := int(math.floor(-math.log(clamped) * m_l))
+	if lvl < 0 {
+		lvl = 0
+	} else if lvl >= st.cfg.max_levels {
+		lvl = st.cfg.max_levels - 1
+	}
+	return lvl
+}
+
+fn (mut st HnswState) greedy_search_layer(qvec []f64, ep int, layer int) !int {
+	mut cur := ep
+	mut cur_dist := st.slot_dist(qvec, cur)!
+	for {
+		mut improved := false
+		adj := st.links[cur][layer]
+		for nb in adj {
+			d := st.slot_dist(qvec, nb)!
+			if d < cur_dist {
+				cur = nb
+				cur_dist = d
+				improved = true
+			}
+		}
+		if !improved {
+			break
+		}
+	}
+	return cur
+}
+
+fn slot_max_heap_sift_up(mut h []SlotCand, idx_in int, tie TieBreakPolicy) {
+	mut idx := idx_in
+	for idx > 0 {
+		parent := (idx - 1) / 2
+		c := if tie == .id_asc {
+			cmp_slot_max_asc(h[idx], h[parent])
+		} else {
+			cmp_slot_max_desc(h[idx], h[parent])
+		}
+		if c >= 0 {
+			break
+		}
+		tmp := h[idx]
+		h[idx] = h[parent]
+		h[parent] = tmp
+		idx = parent
+	}
+}
+
+fn slot_max_heap_sift_down(mut h []SlotCand, idx_in int, tie TieBreakPolicy) {
+	mut idx := idx_in
+	n := h.len
+	for {
+		left := idx * 2 + 1
+		if left >= n {
+			break
+		}
+		right := left + 1
+		mut best := left
+		if right < n {
+			cr := if tie == .id_asc {
+				cmp_slot_max_asc(h[right], h[left])
+			} else {
+				cmp_slot_max_desc(h[right], h[left])
+			}
+			if cr < 0 {
+				best = right
+			}
+		}
+		cb := if tie == .id_asc {
+			cmp_slot_max_asc(h[best], h[idx])
+		} else {
+			cmp_slot_max_desc(h[best], h[idx])
+		}
+		if cb >= 0 {
+			break
+		}
+		tmp := h[idx]
+		h[idx] = h[best]
+		h[best] = tmp
+		idx = best
+	}
+}
+
+fn slot_max_heap_push(mut h []SlotCand, item SlotCand, tie TieBreakPolicy) {
+	h << item
+	slot_max_heap_sift_up(mut h, h.len - 1, tie)
+}
+
+fn slot_max_heap_replace_top(mut h []SlotCand, item SlotCand, tie TieBreakPolicy) {
+	h[0] = item
+	slot_max_heap_sift_down(mut h, 0, tie)
+}
+
+fn slot_max_heap_pop(mut h []SlotCand, tie TieBreakPolicy) SlotCand {
+	top := h[0]
+	last := h.len - 1
+	h[0] = h[last]
+	h.trim(last)
+	if h.len > 0 {
+		slot_max_heap_sift_down(mut h, 0, tie)
+	}
+	return top
+}
+
+fn (mut st HnswState) search_layer(qvec []f64, ep int, ef int, layer int, for_query bool, check_filter bool, allow_ids &bitset.Bitmap, exclude_slot int, mut out []SlotCand) !int {
+	out.clear()
+	vgen := st.next_visited_gen()
+	st.visited_marks[ep] = vgen
+	ep_dist := st.slot_dist(qvec, ep)!
+	mut visited_count := 1
+
+	cap_h := if ef + 16 > 64 { ef + 16 } else { 64 }
+	max_h := if st.total_slots > cap_h { st.total_slots } else { cap_h }
+	min_cmp := if st.cfg.tie_break == .id_asc { cmp_slot_min_asc } else { cmp_slot_min_desc }
+
+	mut cands := tree.new_heap[SlotCand](tree.HeapConfig{
+		initial_cap: cap_h
+		max_cap:     max_h
+	}, min_cmp)!
+	defer {
+		cands.destroy()
+	}
+	mut res := []SlotCand{cap: ef}
+	unsafe {
+		res.flags.set(.noslices)
+	}
+	defer {
+		unsafe { res.free() }
+	}
+
+	ep_cand := SlotCand{
+		slot: ep
+		dist: ep_dist
+		id:   st.slot_ids[ep]
+	}
+	cands.push(ep_cand)!
+	ep_live := ep != exclude_slot && !st.slot_tombstones.contains(u32(ep))
+	ep_accept := ep_live && (!check_filter || allow_ids.contains(u32(ep_cand.id)))
+	if !for_query || ep_accept {
+		if ep_live {
+			slot_max_heap_push(mut res, ep_cand, st.cfg.tie_break)
+		}
+	}
+
+	for !cands.is_empty() {
+		c := cands.pop() or { break }
+		if res.len >= ef && c.dist > res[0].dist {
+			break
+		}
+		adj := st.links[c.slot][layer]
+		for nb in adj {
+			if st.visited_marks[nb] == vgen {
+				continue
+			}
+			st.visited_marks[nb] = vgen
+			d := st.slot_dist(qvec, nb)!
+			visited_count++
+			nb_cand := SlotCand{
+				slot: nb
+				dist: d
+				id:   st.slot_ids[nb]
+			}
+			worst_dist := if res.len >= ef { res[0].dist } else { math.inf(1) }
+			if res.len < ef || d <= worst_dist {
+				cands.push(nb_cand)!
+				nb_live := nb != exclude_slot && !st.slot_tombstones.contains(u32(nb))
+				nb_accept := nb_live && (!for_query || !check_filter
+					|| allow_ids.contains(u32(nb_cand.id)))
+				if nb_accept {
+					if res.len < ef {
+						slot_max_heap_push(mut res, nb_cand, st.cfg.tie_break)
+					} else {
+						cmp_v := if st.cfg.tie_break == .id_asc {
+							cmp_slot_min_asc(nb_cand, res[0])
+						} else {
+							cmp_slot_min_desc(nb_cand, res[0])
+						}
+						if cmp_v < 0 {
+							slot_max_heap_replace_top(mut res, nb_cand, st.cfg.tie_break)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	n := res.len
+	mut tmp := []SlotCand{len: n, cap: n}
+	defer {
+		unsafe { tmp.free() }
+	}
+	for i := n - 1; i >= 0; i-- {
+		tmp[i] = slot_max_heap_pop(mut res, st.cfg.tie_break)
+	}
+	sort_slot_cands_asc(mut tmp, st.cfg.tie_break)
+	for i in 0 .. n {
+		out << tmp[i]
+	}
+	return visited_count
+}
+
+fn (st &HnswState) select_neighbors(cands []SlotCand, m_max int) ![]int {
+	if cands.len <= m_max || st.cfg.neighbor_select == .simple {
+		n := if cands.len < m_max { cands.len } else { m_max }
+		mut sel := []int{len: n, cap: n}
+		for i in 0 .. n {
+			sel[i] = cands[i].slot
+		}
+		return sel
+	}
+	mut selected := []int{cap: m_max}
+	mut discarded := []int{cap: cands.len}
+	unsafe {
+		selected.flags.set(.noslices)
+		discarded.flags.set(.noslices)
+	}
+	defer {
+		unsafe { discarded.free() }
+	}
+	for c in cands {
+		if selected.len >= m_max {
+			break
+		}
+		mut good := true
+		for r in selected {
+			d_er := st.pair_dist(c.slot, r) or {
+				unsafe { selected.free() }
+				return err
+			}
+			if d_er < c.dist {
+				good = false
+				break
+			}
+		}
+		if good {
+			selected << c.slot
+		} else {
+			discarded << c.slot
+		}
+	}
+	for d_slot in discarded {
+		if selected.len >= m_max {
+			break
+		}
+		selected << d_slot
+	}
+	return selected
+}
+
+fn (mut st HnswState) prune_node_links(node_slot int, layer int, m_max int) ! {
+	adj := st.links[node_slot][layer]
+	if adj.len <= m_max {
+		return
+	}
+	mut cands := []SlotCand{len: adj.len, cap: adj.len}
+	defer {
+		unsafe { cands.free() }
+	}
+	for i in 0 .. adj.len {
+		nb := adj[i]
+		d := st.pair_dist(node_slot, nb)!
+		cands[i] = SlotCand{
+			slot: nb
+			dist: d
+			id:   st.slot_ids[nb]
+		}
+	}
+	sort_slot_cands_asc(mut cands, st.cfg.tie_break)
+	selected := st.select_neighbors(cands, m_max)!
+	defer {
+		unsafe { selected.free() }
+	}
+	st.links[node_slot][layer].clear()
+	for s in selected {
+		st.links[node_slot][layer] << s
+	}
+}
+
+fn alloc_planned_links(cap_l int) [][]int {
+	mut planned := [][]int{cap: if cap_l > 0 { cap_l } else { 1 }}
+	unsafe {
+		planned.flags.set(.noslices)
+	}
+	return planned
+}
+
+fn free_planned_links(mut per_layer [][]int) {
+	for i in 0 .. per_layer.len {
+		unsafe {
+			if per_layer[i].cap > 0 {
+				per_layer[i].free()
+			}
+		}
+	}
+	unsafe {
+		if per_layer.cap > 0 {
+			per_layer.free()
+		}
+	}
+}
+
+fn (mut st HnswState) plan_links_for_vec(qvec []f64, lvl int, exclude_slot int, mut per_layer [][]int) ! {
+	if st.live_count == 0 || st.entry_slot < 0 || (exclude_slot >= 0 && st.live_count == 1) {
+		return
+	}
+	mut cur_ep := st.entry_slot
+	for l := st.max_level; l > lvl; l-- {
+		cur_ep = st.greedy_search_layer(qvec, cur_ep, l)!
+	}
+	start_l := if lvl < st.max_level { lvl } else { st.max_level }
+	mut cands := []SlotCand{cap: st.cfg.ef_construction}
+	unsafe {
+		cands.flags.set(.noslices)
+	}
+	defer {
+		unsafe { cands.free() }
+	}
+	for _ in 0 .. start_l + 1 {
+		per_layer << []int{}
+	}
+	for l := start_l; l >= 0; l-- {
+		_ = st.search_layer(qvec, cur_ep, st.cfg.ef_construction, l, false, false, unsafe { nil },
+			exclude_slot, mut cands)!
+		m_max := if l == 0 { st.cfg.m * 2 } else { st.cfg.m }
+		per_layer[l] = st.select_neighbors(cands, m_max)!
+		if cands.len > 0 {
+			cur_ep = cands[0].slot
+		}
+	}
+}
+
+fn (mut st HnswState) apply_planned_links(new_slot int, lvl int, exclude_slot int, mut per_layer [][]int) ! {
+	if per_layer.len == 0 {
+		st.entry_slot = new_slot
+		st.max_level = lvl
+		free_planned_links(mut per_layer)
+		return
+	}
+	for l := per_layer.len - 1; l >= 0; l-- {
+		m_max := if l == 0 { st.cfg.m * 2 } else { st.cfg.m }
+		for nb in per_layer[l] {
+			st.links[new_slot][l] << nb
+			st.links[nb][l] << new_slot
+			if st.links[nb][l].len > m_max {
+				st.prune_node_links(nb, l, m_max)!
+			}
+		}
+	}
+	if (per_layer[0].len == 0 && (st.slot_tombstones.contains(u32(st.entry_slot))
+		|| st.entry_slot == exclude_slot)) || lvl > st.max_level {
+		st.entry_slot = new_slot
+		st.max_level = lvl
+	}
+	free_planned_links(mut per_layer)
+}
+
+fn (mut st HnswState) link_new_slot(new_slot int, lvl int) ! {
+	dim := st.cfg.dim
+	qbase := new_slot * dim
+	qvec := unsafe { st.vectors[qbase..qbase + dim] }
+	cap_l := if lvl < st.max_level { lvl + 1 } else { st.max_level + 1 }
+	mut planned := alloc_planned_links(cap_l)
+	mut ok := false
+	defer {
+		if !ok {
+			free_planned_links(mut planned)
+		}
+	}
+	st.plan_links_for_vec(qvec, lvl, -1, mut planned)!
+	ok = true
+	st.apply_planned_links(new_slot, lvl, -1, mut planned)!
+}
+
+fn prepare_hnsw_locked(mut st HnswState, id VectorId, vec []f64, is_upsert bool) !PreparedVector {
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'hnsw index is closed')
+	}
+	exists := st.id_to_slot.contains(u64(id))
+	if !is_upsert && exists {
+		return errors.new_literal(err_duplicate_id, .conflict, 'duplicate vector id in hnsw index')
+	}
+	is_new_live := !exists
+	if is_new_live && st.live_count >= st.cfg.max_vectors {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'hnsw max_vectors exceeded')
+	}
+	if st.total_slots >= st.cfg.max_slots {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'hnsw max_slots exceeded')
+	}
+	if is_new_live {
+		if !can_add_to_bitmap(&st.live_ids, &st.live_containers, u32(id), st.cfg.max_containers) {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'hnsw max_containers exceeded')
+		}
+	} else {
+		old_slot := st.id_to_slot.get(u64(id)) or { -1 }
+		if old_slot >= 0
+			&& !can_add_to_bitmap(&st.slot_tombstones, &st.tomb_containers, u32(old_slot), st.cfg.max_containers) {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'hnsw tombstone max_containers exceeded')
+		}
+	}
+	mut pvec := []f64{len: st.cfg.dim, cap: st.cfg.dim}
+	mut ok := false
+	defer {
+		if !ok {
+			unsafe { pvec.free() }
+		}
+	}
+	prepare_vec_into(vec, mut pvec, st.cfg.dim, st.cfg.normalize, st.cfg.zero_norm)!
+	lease := st.budget.acquire(hnsw_entry_bytes(st.cfg.dim, st.cfg.m)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'hnsw memory_budget_bytes exceeded')
+	}
+	ok = true
+	return PreparedVector{
+		id:          id
+		vec:         pvec
+		lease:       lease
+		has_lease:   true
+		is_upsert:   is_upsert
+		index_id:    st.index_id
+		expected_rv: st.rev
+		initialized: true
+	}
+}
+
+fn commit_hnsw_locked(mut st HnswState, mut p PreparedVector) ! {
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'hnsw index is closed')
+	}
+	if p.index_id != st.index_id || p.expected_rv != st.rev {
+		return errors.new_literal(err_invalid_options, .conflict, 'prepared write does not match current hnsw revision')
+	}
+	mut old_slot := -1
+	if existing_slot := st.id_to_slot.get(u64(p.id)) {
+		if !p.is_upsert {
+			return errors.new_literal(err_duplicate_id, .conflict, 'duplicate vector id in hnsw index')
+		}
+		old_slot = existing_slot
+	} else if st.live_count >= st.cfg.max_vectors {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'hnsw max_vectors exceeded')
+	}
+	if st.total_slots >= st.cfg.max_slots {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'hnsw max_slots exceeded')
+	}
+	if old_slot < 0 {
+		if !can_add_to_bitmap(&st.live_ids, &st.live_containers, u32(p.id), st.cfg.max_containers) {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'hnsw max_containers exceeded')
+		}
+	} else {
+		if !can_add_to_bitmap(&st.slot_tombstones, &st.tomb_containers, u32(old_slot), st.cfg.max_containers) {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'hnsw tombstone max_containers exceeded')
+		}
+	}
+	new_slot := st.total_slots
+	st.ensure_slot_cap(new_slot + 1)!
+	lvl := st.sample_level()!
+
+	// Compute all distances and neighbor selections BEFORE mutating any graph or index state.
+	cap_l := if lvl < st.max_level { lvl + 1 } else { st.max_level + 1 }
+	mut planned := alloc_planned_links(cap_l)
+	mut committed := false
+	defer {
+		if !committed {
+			free_planned_links(mut planned)
+		}
+	}
+	st.plan_links_for_vec(p.vec, lvl, old_slot, mut planned)!
+
+	st.links[new_slot] = alloc_hnsw_links_for_slot(lvl, st.cfg.m)
+	dim := st.cfg.dim
+	base := new_slot * dim
+	for i in 0 .. dim {
+		st.vectors[base + i] = p.vec[i]
+	}
+	st.slot_ids[new_slot] = p.id
+	st.slot_levels[new_slot] = lvl
+	st.total_slots++
+
+	committed = true
+	st.apply_planned_links(new_slot, lvl, old_slot, mut planned)!
+
+	if old_slot >= 0 {
+		added_tomb := st.slot_tombstones.add(u32(old_slot)) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'tombstone bitmap container limit exceeded')
+		}
+		if added_tomb {
+			record_bitmap_add(mut st.tomb_containers, u32(old_slot))!
+		}
+		st.tombstone_count++
+	} else {
+		added_live := st.live_ids.add(u32(p.id)) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'live_ids bitmap container limit exceeded')
+		}
+		if added_live {
+			record_bitmap_add(mut st.live_containers, u32(p.id))!
+		}
+		st.live_count++
+	}
+	st.id_to_slot.set(u64(p.id), new_slot) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'hnsw id map capacity exceeded')
+	}
+	new_used := st.used_bytes + hnsw_entry_bytes(dim, st.cfg.m)
+	if p.has_lease {
+		p.lease.close()
+		p.has_lease = false
+	}
+	st.update_aggregate_lease(new_used)!
+	st.rev++
+	p.destroy()
+}
+
+fn (mut idx HnswIndex) prepare_impl(id VectorId, vec []f64, is_upsert bool) !PreparedVector {
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
+	}
+	if id == 0 {
+		return errors.new_literal(err_invalid_id, .invalid_input, 'vector id must be non-zero')
+	}
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	return prepare_hnsw_locked(mut st, id, vec, is_upsert)
+}
+
+// prepare_add validates id/vec, capacity, physical slots, and reserves memory budget without mutating state.
+pub fn (mut idx HnswIndex) prepare_add(id VectorId, vec []f64) !PreparedVector {
+	return idx.prepare_impl(id, vec, false)
+}
+
+// prepare_upsert validates id/vec, slot capacity, and reserves delta budget without mutating state.
+pub fn (mut idx HnswIndex) prepare_upsert(id VectorId, vec []f64) !PreparedVector {
+	return idx.prepare_impl(id, vec, true)
+}
+
+// commit_prepared publishes a matching PreparedVector staged on this HnswIndex.
+pub fn (mut idx HnswIndex) commit_prepared(mut p PreparedVector) ! {
+	if !idx.initialized || idx.state == unsafe { nil } || !p.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index or prepared write is uninitialized')
+	}
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	commit_hnsw_locked(mut st, mut p)!
+}
+
+// abort_prepared discards an uncommitted PreparedVector and releases its budget reservation.
+pub fn (mut idx HnswIndex) abort_prepared(mut p PreparedVector) {
+	p.destroy()
+}
+
+// add strictly inserts a new live vector under id, rejecting duplicate live IDs atomically.
+pub fn (mut idx HnswIndex) add(id VectorId, vec []f64) ! {
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
+	}
+	if id == 0 {
+		return errors.new_literal(err_invalid_id, .invalid_input, 'vector id must be non-zero')
+	}
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	mut p := prepare_hnsw_locked(mut st, id, vec, false)!
+	defer {
+		p.destroy()
+	}
+	commit_hnsw_locked(mut st, mut p)!
+}
+
+// upsert inserts or atomically replaces id (tombstoning the old physical slot on replacement).
+pub fn (mut idx HnswIndex) upsert(id VectorId, vec []f64) ! {
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
+	}
+	if id == 0 {
+		return errors.new_literal(err_invalid_id, .invalid_input, 'vector id must be non-zero')
+	}
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	mut p := prepare_hnsw_locked(mut st, id, vec, true)!
+	defer {
+		p.destroy()
+	}
+	commit_hnsw_locked(mut st, mut p)!
+}
+
+// remove tombstones id's physical slot while preserving routing bridges, returning RemoveResult.
+pub fn (mut idx HnswIndex) remove(id VectorId) !RemoveResult {
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
+	}
+	if id == 0 {
+		return errors.new_literal(err_invalid_id, .invalid_input, 'vector id must be non-zero')
+	}
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'hnsw index is closed')
+	}
+	slot := st.id_to_slot.get(u64(id)) or {
+		return RemoveResult{
+			removed: false
+		}
+	}
+	added_tomb := st.slot_tombstones.add(u32(slot)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'tombstone bitmap container limit exceeded')
+	}
+	if added_tomb {
+		record_bitmap_add(mut st.tomb_containers, u32(slot))!
+	}
+	_ = st.id_to_slot.remove(u64(id))
+	removed_live := st.live_ids.remove(u32(id)) or {
+		errors.destroy_error(err)
+		false
+	}
+	if removed_live {
+		record_bitmap_remove(mut st.live_containers, u32(id))
+	}
+	st.live_count--
+	st.tombstone_count++
+	st.rev++
+	return RemoveResult{
+		removed: true
+	}
+}
+
+// compact rebuilds the HNSW graph over live vectors only, reclaiming tombstoned slots and memory
+// budget leases, and returns the count of tombstones reclaimed.
+pub fn (mut idx HnswIndex) compact(ctx &bctx.Context) !int {
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
+	}
+	check_ctx(ctx)!
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'hnsw index is closed')
+	}
+	if st.tombstone_count == 0 {
+		return 0
+	}
+	reclaimed := st.tombstone_count
+	if st.live_count == 0 {
+		st.update_aggregate_lease(0) or {
+			errors.destroy_error(err)
+		}
+		free_hnsw_links_range(mut st.links, st.total_slots)
+		st.links = [][][]int{}
+		unsafe {
+			if st.vectors.cap > 0 {
+				st.vectors.free()
+			}
+			if st.slot_ids.cap > 0 {
+				st.slot_ids.free()
+			}
+			if st.slot_levels.cap > 0 {
+				st.slot_levels.free()
+			}
+			if st.visited_marks.cap > 0 {
+				st.visited_marks.free()
+			}
+		}
+		st.vectors = []f64{}
+		st.slot_ids = []VectorId{}
+		st.slot_levels = []int{}
+		st.visited_marks = []u64{}
+		st.slot_cap = 0
+		st.total_slots = 0
+		st.tombstone_count = 0
+		st.entry_slot = -1
+		st.max_level = -1
+		st.slot_tombstones.clear()
+		st.tomb_containers.destroy()
+		st.tomb_containers = new_container_map(st.cfg.max_containers)!
+		st.rev++
+		return reclaimed
+	}
+
+	// Build compacted state in a temporary HnswState without mutating st until complete.
+	mut tst := new_hnsw_state(st.cfg)!
+	dim := st.cfg.dim
+	tst.ensure_slot_cap(st.live_count) or {
+		free_hnsw_state(mut tst)
+		return err
+	}
+	for s in 0 .. st.total_slots {
+		if (s & 31) == 31 {
+			check_ctx(ctx) or {
+				free_hnsw_state(mut tst)
+				return err
+			}
+		}
+		if st.slot_tombstones.contains(u32(s)) {
+			continue
+		}
+		ns := tst.total_slots
+		lvl := tst.sample_level() or {
+			free_hnsw_state(mut tst)
+			return err
+		}
+		tst.links[ns] = alloc_hnsw_links_for_slot(lvl, st.cfg.m)
+		src_b := s * dim
+		dst_b := ns * dim
+		for i in 0 .. dim {
+			tst.vectors[dst_b + i] = st.vectors[src_b + i]
+		}
+		vid := st.slot_ids[s]
+		tst.slot_ids[ns] = vid
+		tst.slot_levels[ns] = lvl
+		tst.total_slots++
+		tst.live_count++
+		tst.id_to_slot.set(u64(vid), ns) or {
+			free_hnsw_state(mut tst)
+			return err
+		}
+		added_live := tst.live_ids.add(u32(vid)) or {
+			free_hnsw_state(mut tst)
+			return err
+		}
+		if added_live {
+			record_bitmap_add(mut tst.live_containers, u32(vid)) or {
+				free_hnsw_state(mut tst)
+				return err
+			}
+		}
+		tst.link_new_slot(ns, lvl) or {
+			free_hnsw_state(mut tst)
+			return err
+		}
+	}
+	check_ctx(ctx) or {
+		free_hnsw_state(mut tst)
+		return err
+	}
+	tst.update_aggregate_lease(u64(tst.live_count) * hnsw_entry_bytes(dim, st.cfg.m)) or {
+		free_hnsw_state(mut tst)
+		return err
+	}
+
+	// Close old aggregate lease and swap compacted budget + buffers into st.
+	if st.has_active_lease {
+		st.active_lease.close()
+		st.has_active_lease = false
+	}
+	free_hnsw_links_range(mut st.links, st.total_slots)
+	unsafe {
+		if st.vectors.cap > 0 {
+			st.vectors.free()
+		}
+		if st.slot_ids.cap > 0 {
+			st.slot_ids.free()
+		}
+		if st.slot_levels.cap > 0 {
+			st.slot_levels.free()
+		}
+		if st.visited_marks.cap > 0 {
+			st.visited_marks.free()
+		}
+	}
+	st.id_to_slot.destroy()
+	st.live_ids.destroy()
+	st.live_containers.destroy()
+	st.slot_tombstones.destroy()
+	st.tomb_containers.destroy()
+
+	old_budget := st.budget
+	st.budget = tst.budget
+	st.active_lease = tst.active_lease
+	st.has_active_lease = tst.has_active_lease
+	st.used_bytes = tst.used_bytes
+
+	st.vectors = tst.vectors
+	st.slot_ids = tst.slot_ids
+	st.slot_levels = tst.slot_levels
+	st.links = tst.links
+	st.visited_marks = tst.visited_marks
+	st.visited_gen = tst.visited_gen
+	st.slot_cap = tst.slot_cap
+	st.total_slots = tst.total_slots
+	st.live_count = tst.live_count
+	st.tombstone_count = 0
+	st.entry_slot = tst.entry_slot
+	st.max_level = tst.max_level
+	st.id_to_slot = tst.id_to_slot
+	st.live_ids = tst.live_ids
+	st.live_containers = tst.live_containers
+	st.slot_tombstones = tst.slot_tombstones
+	st.tomb_containers = tst.tomb_containers
+	st.rng = tst.rng
+	st.rev++
+
+	// Transfer empty old_budget to tst and clear tst ownership before freeing tst.
+	tst.budget = old_budget
+	tst.active_lease = resources.Lease{}
+	tst.has_active_lease = false
+	tst.used_bytes = 0
+	tst.vectors = []f64{}
+	tst.slot_ids = []VectorId{}
+	tst.slot_levels = []int{}
+	tst.links = [][][]int{}
+	tst.visited_marks = []u64{}
+	tst.slot_cap = 0
+	tst.total_slots = 0
+	tst.live_count = 0
+	tst.id_to_slot = hash.HashMap[u64, int]{}
+	tst.live_ids = bitset.Bitmap{}
+	tst.live_containers = hash.HashMap[u64, int]{}
+	tst.slot_tombstones = bitset.Bitmap{}
+	tst.tomb_containers = hash.HashMap[u64, int]{}
+	free_hnsw_state(mut tst)
+	return reclaimed
+}
+
+// contains reports whether id is currently live (not absent or tombstoned).
+pub fn (idx &HnswIndex) contains(id VectorId) bool {
+	if !idx.initialized || idx.state == unsafe { nil } || id == 0 {
+		return false
+	}
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	if st.closed {
+		return false
+	}
+	return st.id_to_slot.contains(u64(id))
+}
+
+// get_vector_into copies the stored vector for live id into dst without reallocating.
+pub fn (idx &HnswIndex) get_vector_into(id VectorId, mut dst []f64) ! {
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
+	}
+	if id == 0 {
+		return errors.new_literal(err_invalid_id, .invalid_input, 'vector id must be non-zero')
+	}
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'hnsw index is closed')
+	}
+	if dst.len != st.cfg.dim {
+		return errors.new_literal(err_dim_mismatch, .invalid_input, 'dst dimension mismatch')
+	}
+	slot := st.id_to_slot.get(u64(id)) or {
+		return errors.new_literal(err_not_found, .not_found, 'vector id not found in hnsw index')
+	}
+	base := slot * st.cfg.dim
+	for i in 0 .. st.cfg.dim {
+		dst[i] = st.vectors[base + i]
+	}
+}
+
+// len returns the count of live (non-tombstoned) vectors.
+pub fn (idx &HnswIndex) len() int {
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return 0
+	}
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	return st.live_count
+}
+
+// tombstone_count returns the count of currently tombstoned slots pending compact().
+pub fn (idx &HnswIndex) tombstone_count() int {
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return 0
+	}
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	return st.tombstone_count
+}
+
+// dim returns the fixed vector dimension.
+pub fn (idx &HnswIndex) dim() int {
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return 0
+	}
+	return idx.state.cfg.dim
+}
+
+// stats returns descriptive HNSW graph and budget counters.
+pub fn (idx &HnswIndex) stats() HnswStats {
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return HnswStats{}
+	}
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	return HnswStats{
+		live_count:         st.live_count
+		tombstone_count:    st.tombstone_count
+		total_slots:        st.total_slots
+		max_level:          st.max_level
+		dim:                st.cfg.dim
+		memory_used_bytes:  st.budget.used()
+		memory_limit_bytes: st.cfg.memory_budget_bytes
+	}
+}
+
+fn (idx &HnswIndex) nearest_impl(ctx &bctx.Context, query []f64, k int, allow_ids &bitset.Bitmap, check_filter bool, opts HnswSearchOptions) !SearchResult {
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
+	}
+	check_ctx(ctx)!
+	opts.validate()!
+	if k < 1 || opts.ef_search < k {
+		return errors.new_literal(err_invalid_options, .invalid_input, 'k must be >= 1 and ef_search >= k')
+	}
+	if check_filter && (allow_ids == unsafe { nil } || !allow_ids.is_valid()) {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'filter bitmap is uninitialized')
+	}
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'hnsw index is closed')
+	}
+	dim := st.cfg.dim
+	mut qbuf := []f64{len: dim, cap: dim}
+	defer {
+		unsafe { qbuf.free() }
+	}
+	prepare_vec_into(query, mut qbuf, dim, st.cfg.normalize, st.cfg.zero_norm)!
+	if st.live_count == 0 || st.entry_slot < 0 || (check_filter && allow_ids.cardinality() == 0) {
+		return new_search_result([]Neighbor{}, 0)
+	}
+	mut cur_ep := st.entry_slot
+	for l := st.max_level; l >= 1; l-- {
+		cur_ep = st.greedy_search_layer(qbuf, cur_ep, l)!
+	}
+	check_ctx(ctx)!
+	mut cands := []SlotCand{cap: opts.ef_search}
+	unsafe {
+		cands.flags.set(.noslices)
+	}
+	defer {
+		unsafe { cands.free() }
+	}
+	mut visited := st.search_layer(qbuf, cur_ep, opts.ef_search, 0, true, check_filter, allow_ids,
+		-1, mut cands)!
+	// If selective filter yielded fewer than k allowed live hits, scan unvisited allowed IDs.
+	if check_filter && cands.len < k {
+		max_cmp := if st.cfg.tie_break == .id_asc { cmp_slot_max_asc } else { cmp_slot_max_desc }
+		mut fallback_heap := tree.new_heap[SlotCand](tree.HeapConfig{
+			initial_cap: k
+			max_cap:     k
+		}, max_cmp)!
+		defer {
+			fallback_heap.destroy()
+		}
+		for c in cands {
+			fallback_heap.push(c)!
+		}
+		vgen := st.visited_gen
+		mut it := allow_ids.iter()
+		for {
+			aid := it.next() or { break }
+			if aid == 0 {
+				continue
+			}
+			if slot := st.id_to_slot.get(u64(aid)) {
+				if st.visited_marks[slot] == vgen {
+					continue
+				}
+				st.visited_marks[slot] = vgen
+				d := st.slot_dist(qbuf, slot)!
+				visited++
+				sc := SlotCand{
+					slot: slot
+					dist: d
+					id:   VectorId(aid)
+				}
+				if fallback_heap.len() < k {
+					fallback_heap.push(sc)!
+				} else if w := fallback_heap.peek() {
+					cmp_v := if st.cfg.tie_break == .id_asc {
+						cmp_slot_min_asc(sc, w)
+					} else {
+						cmp_slot_min_desc(sc, w)
+					}
+					if cmp_v < 0 {
+						_ = fallback_heap.replace_top(sc)!
+					}
+				}
+			}
+		}
+		fn_n := fallback_heap.len()
+		mut out := []Neighbor{len: fn_n, cap: fn_n}
+		defer {
+			unsafe { out.free() }
+		}
+		for i := fn_n - 1; i >= 0; i-- {
+			if popped := fallback_heap.pop() {
+				out[i] = Neighbor{
+					id:       popped.id
+					distance: popped.dist
+				}
+			}
+		}
+		sort_neighbors_asc(mut out, st.cfg.tie_break)
+		return new_search_result(out, visited)
+	}
+
+	out_n := if cands.len < k { cands.len } else { k }
+	mut out := []Neighbor{len: out_n, cap: out_n}
+	defer {
+		unsafe { out.free() }
+	}
+	for i in 0 .. out_n {
+		out[i] = Neighbor{
+			id:       cands[i].id
+			distance: cands[i].dist
+		}
+	}
+	return new_search_result(out, visited)
+}
+
+// nearest performs approximate top-k HNSW search requiring opts.ef_search >= k.
+pub fn (idx &HnswIndex) nearest(ctx &bctx.Context, query []f64, k int, opts HnswSearchOptions) !SearchResult {
+	return idx.nearest_impl(ctx, query, k, unsafe { nil }, false, opts)
+}
+
+// nearest_filtered performs filtered approximate top-k HNSW search strictly restricted to allow_ids.
+pub fn (idx &HnswIndex) nearest_filtered(ctx &bctx.Context, query []f64, k int, allow_ids &bitset.Bitmap, opts HnswSearchOptions) !SearchResult {
+	return idx.nearest_impl(ctx, query, k, allow_ids, true, opts)
+}
+
+// close marks the shared HNSW index state closed across all cloned handles; idempotent.
+pub fn (mut idx HnswIndex) close() ! {
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
+	}
+	mut st := idx.state
+	st.mtx.lock()
+	st.closed = true
+	st.mtx.unlock()
+}
+
+// destroy releases this handle's reference and underlying state on final release.
+pub fn (mut idx HnswIndex) destroy() {
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return
+	}
+	mut st := idx.state
+	idx.initialized = false
+	idx.state = unsafe { nil }
+	rem := stdatomic.sub_i64(&st.refs, 1)
+	if rem != 0 {
+		return
+	}
+	free_hnsw_state(mut st)
+}

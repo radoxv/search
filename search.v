@@ -8,11 +8,14 @@ module search
 
 import base.context as bctx
 import base.errors
+import collections.bitset
 import math
 import search.fulltext
 import search.vector
 import storage
 import storage.pages
+import sync
+import sync.stdatomic
 
 // Library semantic version matching v.mod.
 pub const version = '0.1.0'
@@ -51,10 +54,7 @@ pub:
 // empty, 0.0 if relevant_ids is empty and retrieved is non-empty) and precision@k = hit_count / k
 // over retrieved_ids[..min(k, len)] and relevant_ids. Rejects k <= 0 or duplicate IDs.
 pub fn evaluate_at_k(retrieved_ids []u32, relevant_ids []u32, k int) !EvalReport {
-	if k < 1 {
-		return errors.new_literal(err_invalid_options, .invalid_input, 'k must be >= 1')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	return evaluate_at_k_impl(retrieved_ids, relevant_ids, k)
 }
 
 // FusionMode selects how lexical hits and vector neighbors are combined.
@@ -200,11 +200,7 @@ pub fn (mut r HybridResult) destroy() {
 // fuse deterministically combines lexical BM25 hits and dense vector neighbors into top-k
 // HybridHits according to cfg. Rejects k <= 0, invalid cfg, NaN/Inf scores, and duplicate IDs.
 pub fn fuse(lexical []fulltext.SearchHit, dense []vector.Neighbor, k int, cfg FusionConfig) !HybridResult {
-	cfg.validate()!
-	if k < 1 {
-		return errors.new_literal(err_invalid_options, .invalid_input, 'k must be >= 1')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	return fuse_impl(lexical, dense, k, cfg)
 }
 
 // HybridDocument pairs a full-text document payload with its dense vector embedding under one ID.
@@ -295,143 +291,558 @@ pub:
 	vector_memory_bytes   u64
 }
 
+struct HybridState {
+mut:
+	mtx                 &sync.Mutex = unsafe { nil }
+	refs                i64
+	closed              bool
+	backend             VectorBackend
+	ft                  fulltext.Index
+	flat                vector.FlatIndex
+	hnsw                vector.HnswIndex
+	fusion              FusionConfig
+	live_ids            bitset.Bitmap
+	live_containers     []u16
+	live_max_containers int
+	rev                 u64
+}
+
+fn check_ctx(ctx &bctx.Context) ! {
+	if ctx == unsafe { nil } || !ctx.is_initialized() {
+		return errors.new_literal(err_invalid_context, .invalid_input, 'invalid or uninitialized context')
+	}
+	ctx.check() or {
+		code := errors.code_of(err)
+		cat := errors.category_of(err)
+		errors.destroy_error(err)
+		if code == bctx.err_canceled || cat == .canceled {
+			return errors.new_literal(err_canceled, .canceled, 'operation canceled by context')
+		}
+		if code == bctx.err_deadline_exceeded || cat == .timeout {
+			return errors.new_literal(err_deadline_exceeded, .timeout, 'operation deadline exceeded')
+		}
+		return errors.new_literal(err_invalid_context, .invalid_input, 'invalid context state')
+	}
+}
+
+fn contains_u16(keys []u16, target u16) bool {
+	for k in keys {
+		if k == target {
+			return true
+		}
+	}
+	return false
+}
+
+fn can_add_live_id(bm &bitset.Bitmap, keys []u16, id u32, max_containers int) bool {
+	key := u16(id >> 16)
+	if contains_u16(keys, key) {
+		return true
+	}
+	return bm.container_count() < max_containers
+}
+
+fn bitmap_add_live_id(mut bm bitset.Bitmap, mut keys []u16, id u32) ! {
+	before := bm.container_count()
+	_ = bm.add(id)!
+	if bm.container_count() > before {
+		unsafe {
+			keys.flags.set(.noslices)
+		}
+		keys << u16(id >> 16)
+	}
+}
+
+fn bitmap_remove_live_id(mut bm bitset.Bitmap, mut keys []u16, id u32) {
+	before := bm.container_count()
+	if _ := bm.remove(id) {
+		if bm.container_count() < before {
+			key := u16(id >> 16)
+			for i in 0 .. keys.len {
+				if keys[i] == key {
+					keys[i] = keys[keys.len - 1]
+					keys.delete_last()
+					break
+				}
+			}
+		}
+	} else {
+		errors.destroy_error(err)
+	}
+}
+
+fn free_hybrid_state(mut st HybridState) {
+	st.ft.destroy()
+	if st.backend == .flat_exact {
+		st.flat.destroy()
+	} else {
+		st.hnsw.destroy()
+	}
+	st.live_ids.destroy()
+	unsafe {
+		if st.live_containers.cap > 0 {
+			st.live_containers.free()
+		}
+	}
+	st.mtx.destroy()
+	unsafe {
+		free(st.mtx)
+		free(st)
+	}
+}
+
 // HybridIndex is a ref-counted, mutex-protected index combining fulltext.Index and
 // vector.FlatIndex or vector.HnswIndex with two-phase cross-index atomicity and single-key
 // SHYB transactional persistence. Shared closed state lives in shared heap state.
 pub struct HybridIndex {
 mut:
+	state       &HybridState = unsafe { nil }
 	initialized bool
 }
 
 // new_hybrid_index validates cfg and constructs an empty HybridIndex.
 pub fn new_hybrid_index(cfg HybridConfig) !HybridIndex {
 	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut ok := false
+	mut ft := fulltext.new_index(cfg.fulltext)!
+	defer {
+		if !ok {
+			ft.destroy()
+		}
+	}
+	mut flat := vector.FlatIndex{}
+	mut hnsw := vector.HnswIndex{}
+	if cfg.vector_backend == .flat_exact {
+		flat = vector.new_flat_index(cfg.flat)!
+	} else {
+		hnsw = vector.new_hnsw_index(cfg.hnsw)!
+	}
+	defer {
+		if !ok {
+			if cfg.vector_backend == .flat_exact {
+				flat.destroy()
+			} else {
+				hnsw.destroy()
+			}
+		}
+	}
+	vec_mc := if cfg.vector_backend == .flat_exact {
+		cfg.flat.max_containers
+	} else {
+		cfg.hnsw.max_containers
+	}
+	mc := if cfg.fulltext.max_containers > vec_mc {
+		cfg.fulltext.max_containers
+	} else {
+		vec_mc
+	}
+	mut live_ids := bitset.new_bitmap(bitset.BitmapConfig{
+		max_containers: mc
+	})!
+	defer {
+		if !ok {
+			live_ids.destroy()
+		}
+	}
+	mut live_containers := []u16{}
+	unsafe {
+		live_containers.flags.set(.noslices)
+	}
+	mtx := sync.new_mutex()
+	st := &HybridState{
+		mtx:                 mtx
+		refs:                1
+		closed:              false
+		backend:             cfg.vector_backend
+		ft:                  ft
+		flat:                flat
+		hnsw:                hnsw
+		fusion:              cfg.fusion
+		live_ids:            live_ids
+		live_containers:     live_containers
+		live_max_containers: mc
+		rev:                 1
+	}
+	ok = true
+	return HybridIndex{
+		state:       st
+		initialized: true
+	}
 }
 
 // clone_handle acquires an additional ref-counted handle for safe cross-thread sharing.
 pub fn (h &HybridIndex) clone_handle() !HybridIndex {
-	if !h.initialized {
+	if !h.initialized || h.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'hybrid index is uninitialized')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut st := h.state
+	st.mtx.lock()
+	if st.closed {
+		st.mtx.unlock()
+		return errors.new_literal(err_closed, .closed, 'hybrid index is closed')
+	}
+	_ = stdatomic.add_i64(&st.refs, 1)
+	st.mtx.unlock()
+	return HybridIndex{
+		state:       st
+		initialized: true
+	}
 }
 
 // is_valid reports whether h is initialized and not destroyed.
 pub fn (h &HybridIndex) is_valid() bool {
-	return h.initialized
+	return h.initialized && h.state != unsafe { nil }
 }
 
 // add strictly inserts doc into both fulltext and vector sub-indexes via two-phase prepare/commit.
 pub fn (mut h HybridIndex) add(doc HybridDocument) ! {
-	if !h.initialized {
+	if !h.initialized || h.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'hybrid index is uninitialized')
 	}
 	if doc.id == 0 {
 		return errors.new_literal(err_invalid_id, .invalid_input, 'document id must be non-zero')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut st := h.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'hybrid index is closed')
+	}
+	ft_doc := fulltext.Document{
+		id:   fulltext.DocId(doc.id)
+		body: doc.body
+		tags: doc.tags
+	}
+	mut p_ft := st.ft.prepare_add(ft_doc)!
+	defer {
+		p_ft.destroy()
+	}
+	mut p_vec := if st.backend == .flat_exact {
+		st.flat.prepare_add(vector.VectorId(doc.id), doc.embedding)!
+	} else {
+		st.hnsw.prepare_add(vector.VectorId(doc.id), doc.embedding)!
+	}
+	defer {
+		p_vec.destroy()
+	}
+	if !can_add_live_id(&st.live_ids, st.live_containers, doc.id, st.live_max_containers) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'hybrid live_ids max_containers exceeded')
+	}
+	if st.backend == .flat_exact {
+		st.flat.commit_prepared(mut p_vec)!
+	} else {
+		st.hnsw.commit_prepared(mut p_vec)!
+	}
+	st.ft.commit_prepared(mut p_ft)!
+	bitmap_add_live_id(mut st.live_ids, mut st.live_containers, doc.id)!
+	st.rev++
 }
 
 // upsert inserts or atomically replaces doc across both sub-indexes via two-phase prepare/commit,
 // preserving previous terms, positions, tags, scores, embedding, revision, and budget on failure.
 pub fn (mut h HybridIndex) upsert(doc HybridDocument) ! {
-	if !h.initialized {
+	if !h.initialized || h.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'hybrid index is uninitialized')
 	}
 	if doc.id == 0 {
 		return errors.new_literal(err_invalid_id, .invalid_input, 'document id must be non-zero')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut st := h.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'hybrid index is closed')
+	}
+	ft_doc := fulltext.Document{
+		id:   fulltext.DocId(doc.id)
+		body: doc.body
+		tags: doc.tags
+	}
+	mut p_ft := st.ft.prepare_upsert(ft_doc)!
+	defer {
+		p_ft.destroy()
+	}
+	mut p_vec := if st.backend == .flat_exact {
+		st.flat.prepare_upsert(vector.VectorId(doc.id), doc.embedding)!
+	} else {
+		st.hnsw.prepare_upsert(vector.VectorId(doc.id), doc.embedding)!
+	}
+	defer {
+		p_vec.destroy()
+	}
+	if !can_add_live_id(&st.live_ids, st.live_containers, doc.id, st.live_max_containers) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'hybrid live_ids max_containers exceeded')
+	}
+	if st.backend == .flat_exact {
+		st.flat.commit_prepared(mut p_vec)!
+	} else {
+		st.hnsw.commit_prepared(mut p_vec)!
+	}
+	st.ft.commit_prepared(mut p_ft)!
+	bitmap_add_live_id(mut st.live_ids, mut st.live_containers, doc.id)!
+	st.rev++
 }
 
 // remove deletes id from both sub-indexes consistently, returning vector.RemoveResult.
 pub fn (mut h HybridIndex) remove(id u32) !vector.RemoveResult {
-	if !h.initialized {
+	if !h.initialized || h.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'hybrid index is uninitialized')
 	}
 	if id == 0 {
 		return errors.new_literal(err_invalid_id, .invalid_input, 'document id must be non-zero')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut st := h.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'hybrid index is closed')
+	}
+	if !st.live_ids.contains(id) {
+		return vector.RemoveResult{
+			removed: false
+		}
+	}
+	_ = st.ft.remove(fulltext.DocId(id))!
+	if st.backend == .flat_exact {
+		_ = st.flat.remove(vector.VectorId(id))!
+	} else {
+		_ = st.hnsw.remove(vector.VectorId(id))!
+	}
+	bitmap_remove_live_id(mut st.live_ids, mut st.live_containers, id)
+	st.rev++
+	return vector.RemoveResult{
+		removed: true
+	}
 }
 
 // compact reclaims tombstoned HNSW slots and memory budget leases (returns 0 on flat_exact).
 pub fn (mut h HybridIndex) compact(ctx &bctx.Context) !int {
-	if !h.initialized {
+	if !h.initialized || h.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'hybrid index is uninitialized')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	check_ctx(ctx)!
+	mut st := h.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'hybrid index is closed')
+	}
+	if st.backend == .flat_exact {
+		return 0
+	}
+	return st.hnsw.compact(ctx)!
 }
 
 // contains reports whether id is present in the hybrid index.
 pub fn (h &HybridIndex) contains(id u32) bool {
-	return false
+	if !h.initialized || h.state == unsafe { nil } || id == 0 {
+		return false
+	}
+	mut st := h.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	return st.live_ids.contains(id)
 }
 
 // len returns the count of indexed hybrid documents.
 pub fn (h &HybridIndex) len() int {
-	return 0
+	if !h.initialized || h.state == unsafe { nil } {
+		return 0
+	}
+	mut st := h.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	return int(st.live_ids.cardinality())
 }
 
 // stats returns descriptive counts, revision, tombstones, and memory usage across both sub-indexes.
 pub fn (h &HybridIndex) stats() HybridStats {
-	return HybridStats{}
+	if !h.initialized || h.state == unsafe { nil } {
+		return HybridStats{}
+	}
+	mut st := h.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	fs := st.ft.stats()
+	if st.backend == .flat_exact {
+		vs := st.flat.stats()
+		return HybridStats{
+			doc_count:             fs.doc_count
+			term_count:            fs.term_count
+			vector_count:          vs.live_count
+			tombstone_count:       0
+			revision:              st.rev
+			fulltext_memory_bytes: fs.memory_used_bytes
+			vector_memory_bytes:   vs.memory_used_bytes
+		}
+	}
+	vs := st.hnsw.stats()
+	return HybridStats{
+		doc_count:             fs.doc_count
+		term_count:            fs.term_count
+		vector_count:          vs.live_count
+		tombstone_count:       vs.tombstone_count
+		revision:              st.rev
+		fulltext_memory_bytes: fs.memory_used_bytes
+		vector_memory_bytes:   vs.memory_used_bytes
+	}
 }
 
 // fulltext_stats returns descriptive statistics from the underlying full-text index.
 pub fn (h &HybridIndex) fulltext_stats() fulltext.IndexStats {
-	return fulltext.IndexStats{}
+	if !h.initialized || h.state == unsafe { nil } {
+		return fulltext.IndexStats{}
+	}
+	mut st := h.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	return st.ft.stats()
+}
+
+struct BmBox {
+mut:
+	bm bitset.Bitmap
 }
 
 // search executes lexical and dense retrieval (with explicit TagFilterMode)
 // and fuses both rankings via cfg.fusion.
 pub fn (h &HybridIndex) search(ctx &bctx.Context, raw_query string, query_vec []f64, opts HybridSearchOptions) !HybridResult {
-	if !h.initialized {
+	if !h.initialized || h.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'hybrid index is uninitialized')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	check_ctx(ctx)!
+	opts.validate()!
+	mut st := h.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'hybrid index is closed')
+	}
+	if st.backend == .hnsw_ann && opts.hnsw_ef_search < opts.vector_candidates {
+		return errors.new_literal(err_invalid_options, .invalid_input, 'hnsw_ef_search must be >= vector_candidates')
+	}
+	if st.backend == .flat_exact && opts.hnsw_ef_search != 0 {
+		return errors.new_literal(err_invalid_options, .invalid_input, 'hnsw_ef_search must be 0 for flat_exact backend')
+	}
+
+	if opts.tag_filter == .none_filter {
+		mut lex_res := st.ft.search_text(ctx, raw_query, opts.multi_term, fulltext.SearchOptions{
+			top_k:     opts.lexical_candidates
+			threshold: .none_threshold
+		})!
+		defer {
+			lex_res.destroy()
+		}
+		mut vec_res := if st.backend == .flat_exact {
+			st.flat.nearest(ctx, query_vec, opts.vector_candidates)!
+		} else {
+			st.hnsw.nearest(ctx, query_vec, opts.vector_candidates, vector.HnswSearchOptions{
+				ef_search: opts.hnsw_ef_search
+			})!
+		}
+		defer {
+			vec_res.destroy()
+		}
+		return fuse(lex_res.hits_view(), vec_res.neighbors_view(), opts.top_k, st.fusion)
+	}
+
+	mut bm_box := &BmBox{
+		bm: st.ft.tag_bitmap(opts.filter_tag)!
+	}
+	defer {
+		bm_box.bm.destroy()
+		unsafe { free(bm_box) }
+	}
+	mut lex_res := st.ft.search_text_filtered(ctx, raw_query, opts.multi_term, &bm_box.bm,
+		fulltext.SearchOptions{
+			top_k:     opts.lexical_candidates
+			threshold: .none_threshold
+		})!
+	defer {
+		lex_res.destroy()
+	}
+	mut vec_res := if st.backend == .flat_exact {
+		st.flat.nearest_filtered(ctx, query_vec, opts.vector_candidates, &bm_box.bm)!
+	} else {
+		st.hnsw.nearest_filtered(ctx, query_vec, opts.vector_candidates, &bm_box.bm,
+			vector.HnswSearchOptions{
+				ef_search: opts.hnsw_ef_search
+			})!
+	}
+	defer {
+		vec_res.destroy()
+	}
+	return fuse(lex_res.hits_view(), vec_res.neighbors_view(), opts.top_k, st.fusion)
 }
 
 // encode_bytes serializes both sub-indexes into a single atomic CRC32C-framed SHYB envelope.
 pub fn (h &HybridIndex) encode_bytes() ![]u8 {
-	if !h.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'hybrid index is uninitialized')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	return encode_hybrid_bytes(h)
 }
 
 // decode_hybrid_bytes validates an SHYB envelope, both child snapshots, and exact ID parity.
 pub fn decode_hybrid_bytes(raw []u8, cfg HybridConfig) !HybridIndex {
-	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	return decode_hybrid_bytes_impl(raw, cfg)
 }
 
 // save_to_store atomically persists the single SHYB envelope under key inside one storage.Transaction.
 pub fn (h &HybridIndex) save_to_store(ctx &bctx.Context, mut st storage.Store, key []u8, durability pages.DurabilityMode) !u64 {
-	if !h.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'hybrid index is uninitialized')
-	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	return save_hybrid_to_store(h, ctx, mut st, key, durability)
 }
 
 // load_from_store loads and validates an SHYB envelope from st under key against cfg.
 pub fn load_from_store(ctx &bctx.Context, mut st storage.Store, key []u8, cfg HybridConfig) !HybridIndex {
-	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	return load_hybrid_from_store(ctx, mut st, key, cfg)
 }
 
 // close marks the shared hybrid index state closed across all cloned handles; idempotent.
 pub fn (mut h HybridIndex) close() ! {
-	if !h.initialized {
+	if !h.initialized || h.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'hybrid index is uninitialized')
 	}
+	mut st := h.state
+	st.mtx.lock()
+	if !st.closed {
+		st.closed = true
+		st.ft.close() or { errors.destroy_error(err) }
+		if st.backend == .flat_exact {
+			st.flat.close() or { errors.destroy_error(err) }
+		} else {
+			st.hnsw.close() or { errors.destroy_error(err) }
+		}
+	}
+	st.mtx.unlock()
 }
 
 // destroy releases this handle's reference and underlying sub-indexes on final release.
 pub fn (mut h HybridIndex) destroy() {
-	if !h.initialized {
+	if !h.initialized || h.state == unsafe { nil } {
 		return
 	}
+	mut st := h.state
+	h.state = unsafe { nil }
 	h.initialized = false
+	rem := stdatomic.sub_i64(&st.refs, 1)
+	if rem != 0 {
+		return
+	}
+	free_hybrid_state(mut st)
 }

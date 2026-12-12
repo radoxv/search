@@ -164,6 +164,7 @@ pub fn (s &Snapshot) term_count() int
 pub fn (s &Snapshot) contains(doc_id DocId) bool
 pub fn (s &Snapshot) search(ctx &bctx.Context, q &Query, opts SearchOptions) !SearchResult
 pub fn (s &Snapshot) search_text(ctx &bctx.Context, raw_query string, mode MultiTermMode, opts SearchOptions) !SearchResult
+pub fn (s &Snapshot) search_text_filtered(ctx &bctx.Context, raw_query string, mode MultiTermMode, allow_ids &bitset.Bitmap, opts SearchOptions) !SearchResult
 pub fn (mut s Snapshot) destroy()
 
 pub struct Index { ... }
@@ -187,6 +188,7 @@ pub fn (idx &Index) posting_bitmap(raw_term string) !bitset.Bitmap
 pub fn (idx &Index) tag_bitmap(tag string) !bitset.Bitmap
 pub fn (idx &Index) search(ctx &bctx.Context, q &Query, opts SearchOptions) !SearchResult
 pub fn (idx &Index) search_text(ctx &bctx.Context, raw_query string, mode MultiTermMode, opts SearchOptions) !SearchResult
+pub fn (idx &Index) search_text_filtered(ctx &bctx.Context, raw_query string, mode MultiTermMode, allow_ids &bitset.Bitmap, opts SearchOptions) !SearchResult
 pub fn (idx &Index) snapshot() !Snapshot
 pub fn (idx &Index) encode_bytes() ![]u8
 pub fn decode_bytes(raw []u8, cfg IndexConfig) !Index

@@ -3,7 +3,7 @@
 - **Import:** `import search.quantize`
 - **V6 Atlas Surface:** `vectorsearch` (P2 — Product Quantization `QuantizedIndex`)
 - **Internal Imports:** `search.vector`
-- **External / `vlib` Imports:** `base.errors`, `base.context`, `base.resources`, `codec`, `collections`, `collections.bitset`, `collections.hash`, `collections.tree`, `kernels`, `kernels.bits`, `kernels.bytes`, `kernels.numeric`, `kernels.random`, `memory`, `storage`, `storage.pages`, `math`, `sync`, `sync.stdatomic`
+- **External / `vlib` Imports:** `base.errors`, `base.context`, `base.resources`, `codec`, `collections.bitset`, `collections.hash`, `kernels`, `kernels.random`, `storage`, `storage.pages`, `math`
 - **DRIFT Contract:** [`.drift/contracts/search-quantize.toml`](../../.drift/contracts/search-quantize.toml)
 
 ## 1. Responsibilities
@@ -18,12 +18,13 @@ vectors with explicit training lifecycle and Asymmetric Distance Computation
    untrained `add`/`upsert`/`nearest`/`encode_into`/`reconstruct_into`
    (`err_not_trained`) and on duplicate `train` (`err_already_trained`). Uses
    `kernels.random.Rng` for reproducible k-means++ initialization and Lloyd's
-   iterations, rescuing empty clusters deterministically by assigning the
-   highest-error training point. Reports exact `reconstruction_mse`.
+   iterations with overflow-safe online mean updates, rescuing empty clusters
+   deterministically by assigning the highest-error training point. Reports
+   exact `reconstruction_mse`.
 3. **Asymmetric Distance Computation (`nearest`, `nearest_filtered`):**
    computes an exact per-subspace lookup table `lut[m][c]` against the
    unquantized query vector (exact sub-vector L2² or inner product) and scans
-   compressed `u8` codes using a bounded `collections.tree.Heap` with explicit
+   compressed `u8` codes using a bounded binary top-k heap with explicit
    `vector.TieBreakPolicy` and optional Roaring `allow_ids` filter.
 4. **CRC32C `SPQX` Persistence:** serializes full codebook + codes + live IDs
    via `codec` and `storage.Store`.

@@ -1,0 +1,870 @@
+module quantize
+
+import base.context as bctx
+import base.errors
+import codec
+import collections.bitset
+import kernels.random
+import math
+import storage
+
+fn make_pq_cfg(dim int, sub int, k_sub int, budget u64) PqConfig {
+	return PqConfig{
+		dim:                    dim
+		subspaces:              sub
+		centroids_per_subspace: k_sub
+		kmeans_iters:           8
+		metric:                 .l2_squared
+		fp_mode:                .strict
+		normalize:              .raw
+		zero_norm:              .reject
+		tie_break:              .id_asc
+		max_vectors:            64
+		max_containers:         16
+		memory_budget_bytes:    budget
+		seed:                   random.Seed{
+			lo: 42
+			hi: 7
+		}
+		rng_algo:               .pcg32_v1
+		checksum:               .crc32c
+	}
+}
+
+fn make_mem_store() !storage.Store {
+	return storage.open_memory(storage.StoreConfig{
+		page_size:             4096
+		max_pages:             128
+		max_wal_record_bytes:  65536
+		max_wal_bytes:         262144
+		max_keys:              64
+		max_versions_per_key:  16
+		max_active_snapshots:  8
+		max_active_txs:        8
+		max_savepoints_per_tx: 4
+		max_key_bytes:         64
+		max_value_bytes:       65536
+		max_scan_rows:         64
+		durability:            .memory_only
+		checksum:              .crc32c
+		recovery:              .truncate_corrupt_tail
+		conflict_policy:       .first_committer_wins
+		zero_on_free:          true
+	})
+}
+
+fn expect_err_code(err IError, expected int) {
+	code := errors.code_of(err)
+	errors.destroy_error(err)
+	assert code == expected
+}
+
+fn test_pq_config_validation() {
+	if mut q := new_quantized_index(PqConfig{}) {
+		q.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_config)
+	}
+
+	mut bad_div := make_pq_cfg(7, 2, 4, 65536)
+	if mut q := new_quantized_index(bad_div) {
+		q.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_config)
+	}
+
+	mut bad_k := make_pq_cfg(4, 2, 1, 65536)
+	if mut q := new_quantized_index(bad_k) {
+		q.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_config)
+	}
+
+	mut bad_k_hi := make_pq_cfg(4, 2, 257, 65536)
+	if mut q := new_quantized_index(bad_k_hi) {
+		q.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_config)
+	}
+
+	bad_cos := PqConfig{
+		dim:                    4
+		subspaces:              2
+		centroids_per_subspace: 2
+		kmeans_iters:           4
+		metric:                 .cosine
+		fp_mode:                .strict
+		normalize:              .raw
+		zero_norm:              .reject
+		tie_break:              .id_asc
+		max_vectors:            16
+		max_containers:         8
+		memory_budget_bytes:    65536
+		seed:                   random.seed_from_u64(1)
+		rng_algo:               .pcg32_v1
+		checksum:               .crc32c
+	}
+	if mut q := new_quantized_index(bad_cos) {
+		q.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_config)
+	}
+
+	bad_zn := PqConfig{
+		dim:                    4
+		subspaces:              2
+		centroids_per_subspace: 2
+		kmeans_iters:           4
+		metric:                 .l2
+		fp_mode:                .strict
+		normalize:              .raw
+		zero_norm:              .max_distance
+		tie_break:              .id_asc
+		max_vectors:            16
+		max_containers:         8
+		memory_budget_bytes:    65536
+		seed:                   random.seed_from_u64(1)
+		rng_algo:               .pcg32_v1
+		checksum:               .crc32c
+	}
+	if mut q := new_quantized_index(bad_zn) {
+		q.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_config)
+	}
+}
+
+fn test_pq_untrained_and_insufficient_samples() ! {
+	bg := bctx.background()
+	mut q := new_quantized_index(make_pq_cfg(4, 2, 4, 65536))!
+	defer {
+		q.destroy()
+	}
+	assert q.is_valid()
+	assert !q.is_trained()
+	assert q.dim() == 4
+	assert q.subspaces() == 2
+	assert q.len() == 0
+
+	v := [1.0, 2.0, 3.0, 4.0]
+	mut codes := [u8(0), 0]
+	mut recon := [0.0, 0.0, 0.0, 0.0]
+	defer {
+		unsafe {
+			v.free()
+			codes.free()
+			recon.free()
+		}
+	}
+	if _ := q.add(1, v) {
+		assert false
+	} else {
+		expect_err_code(err, err_not_trained)
+	}
+	if _ := q.upsert(1, v) {
+		assert false
+	} else {
+		expect_err_code(err, err_not_trained)
+	}
+	if _ := q.encode_into(v, mut codes) {
+		assert false
+	} else {
+		expect_err_code(err, err_not_trained)
+	}
+	if _ := q.reconstruct_into(codes, mut recon) {
+		assert false
+	} else {
+		expect_err_code(err, err_not_trained)
+	}
+	if mut res := q.nearest(&bg, v, 1) {
+		res.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_not_trained)
+	}
+
+	// Only 3 samples for centroids_per_subspace == 4.
+	few := [
+		0.0,
+		0.0,
+		0.0,
+		0.0,
+		1.0,
+		1.0,
+		1.0,
+		1.0,
+		2.0,
+		2.0,
+		2.0,
+		2.0,
+	]
+	defer {
+		unsafe { few.free() }
+	}
+	if _ := q.train(&bg, few) {
+		assert false
+	} else {
+		expect_err_code(err, err_insufficient_samples)
+	}
+	assert !q.is_trained()
+	assert q.stats().memory_used_bytes == 0
+}
+
+fn test_pq_exact_centroids_encode_reconstruct_and_retrain_rejected() ! {
+	bg := bctx.background()
+	mut q := new_quantized_index(make_pq_cfg(4, 2, 2, 65536))!
+	defer {
+		q.destroy()
+	}
+	samples := [
+		1.0,
+		2.0,
+		3.0,
+		4.0,
+		10.0,
+		20.0,
+		30.0,
+		40.0,
+		1.0,
+		2.0,
+		30.0,
+		40.0,
+		10.0,
+		20.0,
+		3.0,
+		4.0,
+	]
+	v := [1.0, 2.0, 3.0, 4.0]
+	mut codes := [u8(0), 0]
+	mut recon := [0.0, 0.0, 0.0, 0.0]
+	defer {
+		unsafe {
+			samples.free()
+			v.free()
+			codes.free()
+			recon.free()
+		}
+	}
+	rep := q.train(&bg, samples)!
+	assert q.is_trained()
+	assert rep.samples_used == 4
+	assert rep.subspaces == 2
+	assert rep.centroids_per_subspace == 2
+	assert rep.reconstruction_mse < 1e-12
+
+	q.encode_into(v, mut codes)!
+	q.reconstruct_into(codes, mut recon)!
+	for i in 0 .. 4 {
+		assert math.abs(recon[i] - v[i]) < 1e-12
+	}
+
+	if _ := q.train(&bg, samples) {
+		assert false
+	} else {
+		expect_err_code(err, err_already_trained)
+	}
+}
+
+fn test_pq_duplicate_zero_mass_training_samples() ! {
+	bg := bctx.background()
+	mut q := new_quantized_index(make_pq_cfg(4, 2, 4, 65536))!
+	defer {
+		q.destroy()
+	}
+	samples := [
+		5.0,
+		5.0,
+		5.0,
+		5.0,
+		5.0,
+		5.0,
+		5.0,
+		5.0,
+		5.0,
+		5.0,
+		5.0,
+		5.0,
+		5.0,
+		5.0,
+		5.0,
+		5.0,
+	]
+	v := [5.0, 5.0, 5.0, 5.0]
+	mut recon := [0.0, 0.0, 0.0, 0.0]
+	mut codes := [u8(0), 0]
+	defer {
+		unsafe {
+			samples.free()
+			v.free()
+			recon.free()
+			codes.free()
+		}
+	}
+	rep := q.train(&bg, samples)!
+	assert math.is_finite(rep.reconstruction_mse)
+	assert rep.reconstruction_mse < 1e-12
+	q.encode_into(v, mut codes)!
+	q.reconstruct_into(codes, mut recon)!
+	for x in recon {
+		assert math.abs(x - 5.0) < 1e-12
+	}
+}
+
+fn test_pq_cosine_max_distance_zero_norm_both_sides() ! {
+	bg := bctx.background()
+	cfg := PqConfig{
+		dim:                    4
+		subspaces:              2
+		centroids_per_subspace: 2
+		kmeans_iters:           4
+		metric:                 .cosine
+		fp_mode:                .strict
+		normalize:              .l2_normalize
+		zero_norm:              .max_distance
+		tie_break:              .id_asc
+		max_vectors:            16
+		max_containers:         8
+		memory_budget_bytes:    65536
+		seed:                   random.seed_from_u64(9)
+		rng_algo:               .pcg32_v1
+		checksum:               .crc32c
+	}
+	mut q := new_quantized_index(cfg)!
+	defer {
+		q.destroy()
+	}
+	samples := [
+		1.0,
+		0.0,
+		0.0,
+		0.0,
+		0.0,
+		0.0,
+		1.0,
+		0.0,
+	]
+	unit := [1.0, 0.0, 0.0, 0.0]
+	zero := [0.0, 0.0, 0.0, 0.0]
+	defer {
+		unsafe {
+			samples.free()
+			unit.free()
+			zero.free()
+		}
+	}
+	_ = q.train(&bg, samples)!
+	q.add(1, unit)!
+	q.add(2, zero)!
+
+	// Non-zero query vs zero-norm stored vector -> 2.0.
+	mut r1 := q.nearest(&bg, unit, 2)!
+	defer {
+		r1.destroy()
+	}
+	assert r1.len() == 2
+	assert r1.at(0)!.id == 1
+	assert r1.at(1)!.id == 2
+	assert math.abs(r1.at(1)!.distance - 2.0) < 1e-12
+
+	// Zero-norm query vs stored vectors -> both 2.0, tie-broken by id_asc.
+	mut r2 := q.nearest(&bg, zero, 2)!
+	defer {
+		r2.destroy()
+	}
+	assert r2.len() == 2
+	assert r2.at(0)!.id == 1
+	assert r2.at(1)!.id == 2
+	assert math.abs(r2.at(0)!.distance - 2.0) < 1e-12
+	assert math.abs(r2.at(1)!.distance - 2.0) < 1e-12
+
+	// Also verify .reject policy fails closed with err_zero_norm.
+	cfg_rej := PqConfig{
+		...cfg
+		zero_norm: .reject
+	}
+	mut q_rej := new_quantized_index(cfg_rej)!
+	defer {
+		q_rej.destroy()
+	}
+	_ = q_rej.train(&bg, samples)!
+	if _ := q_rej.add(1, zero) {
+		assert false
+	} else {
+		expect_err_code(err, err_zero_norm)
+	}
+}
+
+fn new_heap_allow(ids []u32) !&bitset.Bitmap {
+	mut allow := unsafe { &bitset.Bitmap(malloc(sizeof(bitset.Bitmap))) }
+	unsafe {
+		*allow = bitset.new_bitmap(bitset.BitmapConfig{ max_containers: 8 }) or {
+			free(allow)
+			return err
+		}
+	}
+	mut ok := false
+	defer {
+		if !ok {
+			allow.destroy()
+			unsafe { free(allow) }
+		}
+	}
+	for id in ids {
+		_ = allow.add(id)!
+	}
+	ok = true
+	return allow
+}
+
+fn free_heap_allow(mut allow &bitset.Bitmap) {
+	allow.destroy()
+	unsafe { free(allow) }
+}
+
+fn check_pq_filtered(ctx &bctx.Context, q &QuantizedIndex, query []f64, k int) ! {
+	ids := [u32(2), 3]
+	defer {
+		unsafe { ids.free() }
+	}
+	mut allow := new_heap_allow(ids)!
+	mut fres := q.nearest_filtered(ctx, query, k, allow)!
+	assert fres.len() == 2
+	assert fres.at(0)!.id == 2
+	assert fres.at(1)!.id == 3
+	fres.destroy()
+	free_heap_allow(mut allow)
+}
+
+fn test_pq_filtered_remove_upsert_and_error_atomicity() ! {
+	bg := bctx.background()
+	mut q := new_quantized_index(make_pq_cfg(4, 2, 2, 65536))!
+	defer {
+		q.destroy()
+	}
+	samples := [
+		0.0,
+		0.0,
+		0.0,
+		0.0,
+		10.0,
+		10.0,
+		10.0,
+		10.0,
+	]
+	v0 := [0.0, 0.0, 0.0, 0.0]
+	v1 := [10.0, 10.0, 10.0, 10.0]
+	bad_dim := [1.0, 2.0]
+	nan_v := [math.nan(), 0.0, 0.0, 0.0]
+	mut c_out := [u8(9), 9]
+	mut r_out := [7.0, 7.0, 7.0, 7.0]
+	bad_codes := [u8(0), 2]
+	defer {
+		unsafe {
+			samples.free()
+			v0.free()
+			v1.free()
+			bad_dim.free()
+			nan_v.free()
+			c_out.free()
+			r_out.free()
+			bad_codes.free()
+		}
+	}
+	_ = q.train(&bg, samples)!
+	q.add(1, v0)!
+	q.add(2, v1)!
+	q.add(3, v0)!
+
+	// Error atomicity on encode_into / reconstruct_into.
+	if _ := q.encode_into(nan_v, mut c_out) {
+		assert false
+	} else {
+		expect_err_code(err, err_nan_or_inf)
+	}
+	assert c_out[0] == 9 && c_out[1] == 9
+
+	if _ := q.reconstruct_into(bad_codes, mut r_out) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_options)
+	}
+	assert r_out[0] == 7.0 && r_out[3] == 7.0
+
+	if _ := q.add(4, bad_dim) {
+		assert false
+	} else {
+		expect_err_code(err, err_dim_mismatch)
+	}
+	assert q.len() == 3
+
+	// Upsert id 2 to v0 and verify get_codes_into.
+	q.upsert(2, v0)!
+	mut c1 := [u8(0), 0]
+	mut c2 := [u8(0), 0]
+	defer {
+		unsafe {
+			c1.free()
+			c2.free()
+		}
+	}
+	q.get_codes_into(1, mut c1)!
+	q.get_codes_into(2, mut c2)!
+	assert c1[0] == c2[0] && c1[1] == c2[1]
+
+	// Filtered search + remove.
+	check_pq_filtered(&bg, &q, v0, 5)!
+
+	rm := q.remove(2)!
+	assert rm.removed
+	assert !q.contains(2)
+	assert q.len() == 2
+	rm_miss := q.remove(999)!
+	assert !rm_miss.removed
+}
+
+fn test_pq_memory_budget_and_canceled_training_atomicity() ! {
+	// Codebook for dim=4, k=2 is 2*4*8 = 64 bytes. Entry is 2+16 = 18 bytes.
+	// Budget = 90 allows codebook (64) + 1 vector (18) = 82, rejects 2nd vector (100 > 90).
+	bg := bctx.background()
+	mut q := new_quantized_index(make_pq_cfg(4, 2, 2, 90))!
+	defer {
+		q.destroy()
+	}
+	samples := [
+		0.0,
+		0.0,
+		0.0,
+		0.0,
+		1.0,
+		1.0,
+		1.0,
+		1.0,
+	]
+	v := [0.0, 0.0, 0.0, 0.0]
+	defer {
+		unsafe {
+			samples.free()
+			v.free()
+		}
+	}
+
+	mut bg_mut := bctx.background()
+	mut cctx, mut cancel := bctx.with_cancel(mut bg_mut, bctx.ContextOptions{
+		max_callbacks: 4
+		max_children:  4
+	})!
+	defer {
+		cancel.close()
+		cctx.destroy()
+	}
+	cancel.cancel()
+	if _ := q.train(&cctx, samples) {
+		assert false
+	} else {
+		expect_err_code(err, err_canceled)
+	}
+	assert !q.is_trained()
+	assert q.stats().memory_used_bytes == 0
+
+	// Now train cleanly with background context.
+	_ = q.train(&bg, samples)!
+	assert q.is_trained()
+	q.add(1, v)!
+	assert q.len() == 1
+	if _ := q.add(2, v) {
+		assert false
+	} else {
+		expect_err_code(err, err_limit_exceeded)
+	}
+	assert q.len() == 1
+}
+
+fn test_pq_spqx_codec_corrupt_and_store_roundtrip() ! {
+	bg := bctx.background()
+	cfg := make_pq_cfg(4, 2, 2, 65536)
+	mut q := new_quantized_index(cfg)!
+	defer {
+		q.destroy()
+	}
+	samples := [
+		0.0,
+		0.0,
+		0.0,
+		0.0,
+		5.0,
+		5.0,
+		5.0,
+		5.0,
+	]
+	v0 := [0.0, 0.0, 0.0, 0.0]
+	v1 := [5.0, 5.0, 5.0, 5.0]
+	defer {
+		unsafe {
+			samples.free()
+			v0.free()
+			v1.free()
+		}
+	}
+	_ = q.train(&bg, samples)!
+	q.add(10, v0)!
+	q.add(20, v1)!
+
+	mut st := make_mem_store()!
+	defer {
+		st.destroy()
+	}
+	key := [u8(`p`), `q`, `1`]
+	missing_key := [u8(`m`), `i`, `s`]
+	defer {
+		unsafe {
+			key.free()
+			missing_key.free()
+		}
+	}
+	_ = q.save_to_store(&bg, mut st, key, .memory_only)!
+	mut q2 := load_from_store(&bg, mut st, key, cfg)!
+	defer {
+		q2.destroy()
+	}
+	assert q2.is_trained()
+	assert q2.len() == 2
+	assert q2.contains(10) && q2.contains(20)
+
+	if mut miss := load_from_store(&bg, mut st, missing_key, cfg) {
+		miss.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_not_found)
+	}
+
+	mut raw := q.encode_bytes()!
+	defer {
+		unsafe { raw.free() }
+	}
+	raw[raw.len - 1] ^= u8(0xff)
+	if mut bad := decode_bytes(raw, cfg) {
+		bad.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_corrupt)
+	}
+
+	// Config mismatch rejected.
+	raw[raw.len - 1] ^= u8(0xff)
+	cfg_diff := make_pq_cfg(4, 4, 2, 65536)
+	if mut bad_cfg := decode_bytes(raw, cfg_diff) {
+		bad_cfg.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_corrupt)
+	}
+}
+
+fn test_pq_zero_value_close_and_destroy_idempotent() ! {
+	bg := bctx.background()
+	mut zq := QuantizedIndex{}
+	assert !zq.is_valid()
+	assert !zq.is_trained()
+	assert zq.len() == 0
+	assert zq.dim() == 0
+	assert zq.subspaces() == 0
+	zq.destroy()
+	zq.destroy()
+
+	qvec := [1.0, 0.0, 0.0, 0.0]
+	defer {
+		unsafe { qvec.free() }
+	}
+	if mut r := zq.nearest(&bg, qvec, 1) {
+		r.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_uninitialized)
+	}
+
+	mut q := new_quantized_index(make_pq_cfg(4, 2, 2, 65536))!
+	q.close()!
+	q.close()!
+	if _ := q.train(&bg, qvec) {
+		assert false
+	} else {
+		expect_err_code(err, err_closed)
+	}
+	q.destroy()
+	q.destroy()
+}
+
+fn test_pq_extreme_finite_samples_atomicity_and_reloadability() ! {
+	bg := bctx.background()
+	cfg := make_pq_cfg(4, 2, 2, 65536)
+
+	// Identical extreme finite samples (1e307) must not overflow in Welford mean update
+	// and must produce a finite, SPQX-reloadable codebook.
+	mut q_same := new_quantized_index(cfg)!
+	defer {
+		q_same.destroy()
+	}
+	same_samples := [
+		1e307,
+		1e307,
+		1e307,
+		1e307,
+		1e307,
+		1e307,
+		1e307,
+		1e307,
+	]
+	defer {
+		unsafe { same_samples.free() }
+	}
+	rep := q_same.train(&bg, same_samples)!
+	assert q_same.is_trained()
+	assert math.is_finite(rep.reconstruction_mse)
+	raw := q_same.encode_bytes()!
+	defer {
+		unsafe { raw.free() }
+	}
+	mut reloaded := decode_bytes(raw, cfg)!
+	defer {
+		reloaded.destroy()
+	}
+	assert reloaded.is_trained()
+
+	// Huge-spread finite samples whose MSE overflows f64 must fail atomically with err_nan_or_inf
+	// without publishing an unreloadable index or leaking budget.
+	mut q_spread := new_quantized_index(cfg)!
+	defer {
+		q_spread.destroy()
+	}
+	spread_samples := [
+		1e307,
+		1e307,
+		1e307,
+		1e307,
+		-1e307,
+		-1e307,
+		-1e307,
+		-1e307,
+		1e307,
+		-1e307,
+		1e307,
+		-1e307,
+	]
+	defer {
+		unsafe { spread_samples.free() }
+	}
+	if _ := q_spread.train(&bg, spread_samples) {
+		assert false
+	} else {
+		expect_err_code(err, err_nan_or_inf)
+	}
+	assert !q_spread.is_trained()
+	assert q_spread.stats().memory_used_bytes == 0
+}
+
+fn test_pq_spqx_zero_norm_flag_rejected_on_l2_squared() ! {
+	bg := bctx.background()
+	cfg := make_pq_cfg(4, 2, 2, 65536)
+	mut q := new_quantized_index(cfg)!
+	defer {
+		q.destroy()
+	}
+	samples := [
+		0.0,
+		0.0,
+		0.0,
+		0.0,
+		5.0,
+		5.0,
+		5.0,
+		5.0,
+	]
+	v0 := [0.0, 0.0, 0.0, 0.0]
+	defer {
+		unsafe {
+			samples.free()
+			v0.free()
+		}
+	}
+	_ = q.train(&bg, samples)!
+	q.add(1, v0)!
+
+	raw := q.encode_bytes()!
+	defer {
+		unsafe { raw.free() }
+	}
+	limits := pq_codec_limits(u64(raw.len))
+	frame, _ := codec.decode_frame(raw, .crc32c, limits)!
+	mut bad_payload := []u8{len: frame.payload.len, cap: frame.payload.len}
+	defer {
+		unsafe { bad_payload.free() }
+	}
+	for i in 0 .. frame.payload.len {
+		bad_payload[i] = frame.payload[i]
+	}
+	// Payload layout: 28-byte header + codebook (2*4*8 = 64 bytes) + slot 0 (4-byte id + 1-byte zn_flag + 2-byte codes).
+	zn_offset := 28 + 2 * 4 * 8 + 4
+	bad_payload[zn_offset] = u8(1)
+	bad_raw := wrap_pq_frame(bad_payload)!
+	defer {
+		unsafe { bad_raw.free() }
+	}
+	if mut bad := decode_bytes(bad_raw, cfg) {
+		bad.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_corrupt)
+	}
+}
+
+fn test_pq_aggregate_lease_and_container_preflight() ! {
+	bg := bctx.background()
+	mut cfg := make_pq_cfg(4, 2, 2, 65536)
+	cfg = PqConfig{
+		...cfg
+		max_containers: 1
+	}
+	mut q := new_quantized_index(cfg)!
+	defer {
+		q.destroy()
+	}
+	samples := [
+		0.0,
+		0.0,
+		0.0,
+		0.0,
+		5.0,
+		5.0,
+		5.0,
+		5.0,
+	]
+	v0 := [0.0, 0.0, 0.0, 0.0]
+	defer {
+		unsafe {
+			samples.free()
+			v0.free()
+		}
+	}
+	_ = q.train(&bg, samples)!
+	assert q.state.budget.active_leases() == 1
+	q.add(1, v0)!
+	q.add(2, v0)!
+	q.upsert(2, v0)!
+	assert q.state.budget.active_leases() == 1
+	// Adding id in a second Roaring container (>65535) must fail preflight with err_limit_exceeded.
+	if _ := q.add(70000, v0) {
+		assert false
+	} else {
+		expect_err_code(err, err_limit_exceeded)
+	}
+	assert q.len() == 2
+	assert q.state.budget.active_leases() == 1
+	_ = q.remove(2)!
+	assert q.state.budget.active_leases() == 1
+}

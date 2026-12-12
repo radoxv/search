@@ -19,7 +19,7 @@
 3. **Explicit Hybrid Rank & Score Fusion (`fuse`):** deterministically combines
    `[]fulltext.SearchHit` and `[]vector.Neighbor` via either:
    - **Reciprocal Rank Fusion (`.rrf`):** `lexical_weight / (rrf_k + rank_lex) + vector_weight / (rrf_k + rank_vec)` (requires `score_norm == .none_norm`).
-   - **Weighted Linear Combination (`.weighted_linear`):** requires `rrf_k == 0.0` and explicit `ScoreNormMode` (`.min_max` with overflow-safe range scaling or `.none_norm` summing `lexical_weight * lex_score + vector_weight * (-vec_distance)`), failing closed with `err_nan_or_inf` if any computed score overflows to non-finite.
+   - **Weighted Linear Combination (`.weighted_linear`):** requires `rrf_k == 0.0` and explicit `ScoreNormMode` (`.min_max` with exact direct span and overflow-safe half-span fallback, or `.none_norm` summing `lexical_weight * lex_score + vector_weight * (-vec_distance)` — note that under `.none_norm`, positive vector distances subtract from the fused score while an absent modality contributes `0.0`, so choose `.min_max` or `.rrf` when combining disjoint positive-distance lists), failing closed with `err_nan_or_inf` if any computed score overflows to non-finite.
 4. **Transactional Unified `HybridIndex`:** composes `fulltext.Index` and an
    explicitly selected vector backend (`.flat_exact` or `.hnsw_ann`) under a
    single thread-safe mutex using two-phase `prepare_*`/`commit_prepared`

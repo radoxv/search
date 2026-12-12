@@ -20,7 +20,7 @@ persistence.
   supplied explicitly. Zero values and `.unset` enums fail closed.
 - **Explicit lifecycle (GC default & `-gc none`):** owning indexes, queries,
   token streams, snapshots, and search results release heap memory idempotently
-  via `close()` / `destroy()`, targeting 0 leaks under GCC ASan/LSan/UBSan
+  via `close()` / `destroy()`, verified for 0 leaks under GCC ASan/LSan/UBSan
   (`make lsan`) and 0 data races under ThreadSanitizer (`make tsan`).
 - **Honest retrieval guarantees:** `FlatIndex` provides the exact brute-force
   reference oracle; `HnswIndex` and `QuantizedIndex` are approximate indexes
