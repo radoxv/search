@@ -1,0 +1,142 @@
+drift = "0.3"
+id = "search-fulltext"
+intent = "Verify inverted full-text BM25 ranking and tie-breaking, boolean AND/OR/NOT Roaring posting semantics, positional phrase queries with stopword gap handling and unsupported rejection on term_freq_only, tag bitmap filtering and interop, duplicate-add atomicity and upsert/remove stats, Snapshot isolation, SFTS storage.Store persistence with analyzer fingerprint guard, corruption detection, memory/query bounds, and zero-value/unset/canceled-context fail-closed in search.fulltext."
+
+[use]
+profile = "search-api@1"
+
+[scope]
+surface = "search.fulltext"
+writes = []
+reads = ["search.analyzer.spec"]
+indirect = "none"
+out = ["search.fulltext.index"]
+
+[bind]
+code = ["fulltext/*.v"]
+
+[cases.fulltext-add-and-bm25-ranking-order]
+at = ["unit"]
+writes = []
+when.operation = "bm25_ranking_order"
+when.text_arg = "temperature"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.bool_output = true
+then.text_output = "0.6951,0.3902"
+then.items = ["1", "2"]
+
+[cases.fulltext-bm25-deterministic-tie-break]
+at = ["unit"]
+writes = []
+when.operation = "bm25_tie_break"
+when.text_arg = "pressure"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.text_output = "5,2"
+then.items = ["2", "5"]
+
+[cases.fulltext-boolean-and-or-not-set-semantics]
+at = ["unit"]
+writes = []
+when.operation = "boolean_set_semantics"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.items = ["1", "3"]
+
+[cases.fulltext-phrase-query-respects-order-and-stopword-gap]
+at = ["unit"]
+writes = []
+when.operation = "phrase_order_and_gap"
+when.text_arg = "high pressure"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.items = ["1"]
+
+[cases.fulltext-phrase-query-rejected-without-positions]
+at = ["unit"]
+writes = []
+when.operation = "phrase_without_positions"
+when.text_arg = "high pressure"
+then.ok = false
+then.error_code = "110209"
+then.category = "unsupported"
+
+[cases.fulltext-tag-bitmap-filter-and-posting-interop]
+at = ["unit"]
+writes = []
+when.operation = "tag_bitmap_interop"
+when.text_arg = "sensor"
+when.text_extra = "prod"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+then.items = ["2"]
+
+[cases.fulltext-duplicate-add-atomic-and-upsert-remove-exact-stats]
+at = ["unit"]
+writes = []
+when.operation = "dup_upsert_remove"
+then.ok = false
+then.error_code = "110205"
+then.category = "conflict"
+then.int_output = 1
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.fulltext-snapshot-isolated-from-mutations]
+at = ["unit"]
+writes = []
+when.operation = "snapshot_isolation"
+when.text_arg = "alpha"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 0
+then.bool_output = true
+then.items = ["1", "2"]
+
+[cases.fulltext-codec-and-store-roundtrip-with-analyzer-guard]
+at = ["unit"]
+writes = []
+when.operation = "store_roundtrip_and_analyzer_guard"
+then.ok = false
+then.error_code = "110211"
+then.category = "conflict"
+then.bool_output = true
+then.items = ["1", "2"]
+
+[cases.fulltext-corrupt-payload-rejected]
+at = ["unit"]
+writes = []
+when.operation = "corrupt_payload"
+then.ok = false
+then.error_code = "110210"
+then.category = "corrupt"
+
+[cases.fulltext-memory-budget-and-query-depth-atomic]
+at = ["unit"]
+writes = []
+when.operation = "budget_and_query_depth"
+when.int_limit = 2
+then.ok = false
+then.error_code = "110208"
+then.category = "limit_exceeded"
+then.int_output = 110208
+then.bool_output = true
+
+[cases.fulltext-zero-value-unset-and-canceled-ctx-rejected]
+at = ["unit"]
+writes = []
+when.operation = "zero_unset_canceled"
+then.ok = false
+then.error_code = "110202"
+then.category = "invalid_input"
+then.int_output = 110201
+then.int_secondary = 110204
+then.int_tertiary = 110212

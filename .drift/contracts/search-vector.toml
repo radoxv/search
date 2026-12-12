@@ -1,0 +1,142 @@
+drift = "0.3"
+id = "search-vector"
+intent = "Verify explicit L2/L2-squared/cosine/dot-product Metric distance and zero-norm policies, exact FlatIndex brute-force nearest-neighbor tie-break, filtered search, and nearest_into, HnswIndex recall@k against FlatIndex, filtered HNSW allow-list enforcement, tombstone deletion routing and compact(), dimension/NaN/duplicate/budget error atomicity, SHNS storage.Store persistence and corruption rejection, and zero-value/unset/ef/canceled-context fail-closed in search.vector."
+
+[use]
+profile = "search-api@1"
+
+[scope]
+surface = "search.vector"
+writes = []
+reads = []
+indirect = "none"
+out = ["search.vector.index"]
+
+[bind]
+code = ["vector/*.v"]
+
+[cases.vector-metric-l2-cosine-dot-exact]
+at = ["unit"]
+writes = []
+when.operation = "metric_exact"
+then.ok = true
+then.error_code = ""
+then.int_output = 5
+then.bool_output = true
+
+[cases.vector-cosine-zero-norm-policies]
+at = ["unit"]
+writes = []
+when.operation = "cosine_zero_norm"
+then.ok = false
+then.error_code = "110309"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.vector-flat-exact-nearest-and-tie-break]
+at = ["unit"]
+writes = []
+when.operation = "flat_tie_break"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.text_output = "5,2"
+then.items = ["2", "5"]
+
+[cases.vector-flat-filtered-and-nearest-into]
+at = ["unit"]
+writes = []
+when.operation = "flat_filtered_into"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.bool_output = true
+then.items = ["2", "4"]
+
+[cases.vector-hnsw-recall-against-flat-oracle]
+at = ["unit"]
+writes = []
+when.operation = "hnsw_recall_oracle"
+when.int_input = 250
+when.int_arg = 8
+when.int_limit = 10
+when.int_extra = 32
+then.ok = true
+then.error_code = ""
+then.int_output = 50
+then.int_secondary = 10
+then.bool_output = true
+
+[cases.vector-hnsw-filtered-search-strict-allowlist]
+at = ["unit"]
+writes = []
+when.operation = "hnsw_filtered_allowlist"
+when.int_limit = 5
+then.ok = true
+then.error_code = ""
+then.int_output = 5
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.vector-hnsw-tombstone-delete-routing-and-compact]
+at = ["unit"]
+writes = []
+when.operation = "hnsw_delete_and_compact"
+when.int_input = 80
+when.int_arg = 20
+then.ok = true
+then.error_code = ""
+then.int_output = 20
+then.int_secondary = 0
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.vector-dim-mismatch-and-nan-atomic]
+at = ["unit"]
+writes = []
+when.operation = "dim_and_nan_atomic"
+then.ok = false
+then.error_code = "110307"
+then.category = "invalid_input"
+then.int_output = 110308
+then.bool_output = true
+
+[cases.vector-duplicate-id-atomic-and-upsert]
+at = ["unit"]
+writes = []
+when.operation = "dup_and_upsert"
+then.ok = false
+then.error_code = "110305"
+then.category = "conflict"
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.vector-memory-budget-enforced-atomic]
+at = ["unit"]
+writes = []
+when.operation = "memory_budget_atomic"
+when.int_limit = 128
+then.ok = false
+then.error_code = "110310"
+then.category = "limit_exceeded"
+then.bool_output = true
+
+[cases.vector-hnsw-store-roundtrip-and-corrupt-rejected]
+at = ["unit"]
+writes = []
+when.operation = "hnsw_store_and_corrupt"
+then.ok = false
+then.error_code = "110312"
+then.category = "corrupt"
+then.bool_output = true
+
+[cases.vector-zero-value-unset-ef-and-canceled-ctx-rejected]
+at = ["unit"]
+writes = []
+when.operation = "zero_unset_ef_canceled"
+then.ok = false
+then.error_code = "110302"
+then.category = "invalid_input"
+then.int_output = 110301
+then.int_secondary = 110311
+then.int_tertiary = 110313

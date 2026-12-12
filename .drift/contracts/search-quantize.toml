@@ -1,0 +1,120 @@
+drift = "0.3"
+id = "search-quantize"
+intent = "Verify Product Quantization untrained fail-closed, insufficient-sample training atomicity, exact-centroid k-means++ training and encode_into/reconstruct_into round-trip, ADC recall@k against exact FlatIndex oracle, Roaring-filtered search and removal, subspace divisibility and centroid-count validation, dim/NaN/bad-code error atomicity, duplicate/memory-budget enforcement, SPQX storage.Store round-trip and corruption rejection, and zero-value/canceled-context fail-closed in search.quantize."
+
+[use]
+profile = "search-api@1"
+
+[scope]
+surface = "search.quantize"
+writes = []
+reads = ["search.vector.index"]
+indirect = "none"
+out = ["search.quantize.index"]
+
+[bind]
+code = ["quantize/*.v"]
+
+[cases.pq-untrained-add-and-nearest-rejected]
+at = ["unit"]
+writes = []
+when.operation = "untrained_rejected"
+then.ok = false
+then.error_code = "110404"
+then.category = "conflict"
+then.int_output = 110404
+
+[cases.pq-train-insufficient-samples-atomic]
+at = ["unit"]
+writes = []
+when.operation = "insufficient_samples"
+when.int_limit = 4
+then.ok = false
+then.error_code = "110406"
+then.category = "invalid_input"
+then.bool_output = false
+
+[cases.pq-train-exact-centroids-and-reconstruct-into]
+at = ["unit"]
+writes = []
+when.operation = "exact_centroids_and_retrain"
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.int_secondary = 110405
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "1.0,2.0,3.0,4.0"
+
+[cases.pq-adc-recall-against-flat-oracle]
+at = ["unit"]
+writes = []
+when.operation = "adc_recall_oracle"
+when.int_input = 160
+when.int_arg = 8
+when.int_limit = 10
+then.ok = true
+then.error_code = ""
+then.int_output = 50
+then.bool_output = true
+
+[cases.pq-filtered-search-and-remove]
+at = ["unit"]
+writes = []
+when.operation = "filtered_and_remove"
+when.int_limit = 3
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.pq-dim-subspaces-indivisible-and-unset-rejected]
+at = ["unit"]
+writes = []
+when.operation = "invalid_geometry"
+when.int_input = 7
+when.int_arg = 2
+then.ok = false
+then.error_code = "110401"
+then.category = "invalid_input"
+then.int_output = 110401
+
+[cases.pq-dim-mismatch-nan-and-bad-code-atomic]
+at = ["unit"]
+writes = []
+when.operation = "dim_nan_bad_code"
+then.ok = false
+then.error_code = "110411"
+then.category = "invalid_input"
+then.int_output = 110410
+then.int_secondary = 110414
+then.bool_output = true
+
+[cases.pq-memory-budget-and-duplicate-id-atomic]
+at = ["unit"]
+writes = []
+when.operation = "budget_and_dup_atomic"
+then.ok = false
+then.error_code = "110408"
+then.category = "conflict"
+then.int_output = 110413
+then.bool_output = true
+
+[cases.pq-store-roundtrip-and-corrupt-rejected]
+at = ["unit"]
+writes = []
+when.operation = "store_roundtrip_and_corrupt"
+then.ok = false
+then.error_code = "110415"
+then.category = "corrupt"
+then.bool_output = true
+
+[cases.pq-zero-value-and-canceled-ctx-rejected]
+at = ["unit"]
+writes = []
+when.operation = "zero_and_canceled"
+then.ok = false
+then.error_code = "110402"
+then.category = "invalid_input"
+then.int_output = 110416

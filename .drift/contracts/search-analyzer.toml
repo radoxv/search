@@ -1,0 +1,123 @@
+drift = "0.3"
+id = "search-analyzer"
+intent = "Verify deterministic Unicode 16.0.0 NFC normalization and ASCII case folding, locale-guarded Turkic case folding, position-preserving stopword removal, token length/count bounds, canonical order- and seed-independent AnalyzerConfig fingerprinting, error-atomic analyze_into, invalid UTF-8 rejection, unset policy and zero-value fail-closed, and combining-run limits in search.analyzer."
+
+[use]
+profile = "search-api@1"
+
+[scope]
+surface = "search.analyzer"
+writes = []
+reads = []
+indirect = "none"
+out = ["search.analyzer.spec"]
+
+[bind]
+code = ["analyzer/*.v"]
+
+[cases.analyzer-unicode-nfc-and-ascii-fold]
+at = ["unit"]
+writes = []
+when.operation = "unicode_nfc_ascii_fold"
+when.text_arg = "Café Temperature-42!"
+when.text_extra = "Café"
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.bool_output = true
+then.items = ["café", "temperature", "42"]
+
+[cases.analyzer-turkic-case-fold-and-locale-guard]
+at = ["unit"]
+writes = []
+when.operation = "turkic_fold_and_locale_guard"
+when.text_arg = "Iİ"
+when.text_extra = "tr"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.int_secondary = 110107
+then.items = ["ıi"]
+
+[cases.analyzer-stopwords-preserve-position-gap]
+at = ["unit"]
+writes = []
+when.operation = "stopwords_position_gap"
+when.text_arg = "the heat of the boiler"
+when.samples = ["the", "of"]
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 4
+then.items = ["heat", "boiler"]
+
+[cases.analyzer-token-length-and-count-bounds]
+at = ["unit"]
+writes = []
+when.operation = "token_bounds"
+when.text_arg = "a ok hello toolong"
+when.text_extra = "ok hello extra"
+when.int_input = 2
+when.int_arg = 5
+when.int_limit = 2
+then.ok = false
+then.error_code = "110104"
+then.category = "limit_exceeded"
+then.int_output = 2
+then.bool_output = true
+then.items = ["ok", "hello"]
+
+[cases.analyzer-fingerprint-canonical-order-and-seed-invariant]
+at = ["unit"]
+writes = []
+when.operation = "fingerprint_canonical"
+when.samples = ["the", "and", "of"]
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.analyzer-into-matches-analyze-and-atomic-on-small-buf]
+at = ["unit"]
+writes = []
+when.operation = "analyze_into_atomic"
+when.text_arg = "boiler sensor"
+then.ok = false
+then.error_code = "110105"
+then.category = "limit_exceeded"
+then.int_output = 2
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.analyzer-invalid-utf8-rejected]
+at = ["unit"]
+writes = []
+when.operation = "invalid_utf8"
+then.ok = false
+then.error_code = "110103"
+then.category = "invalid_input"
+
+[cases.analyzer-unset-policy-rejected]
+at = ["unit"]
+writes = []
+when.operation = "unset_policy"
+then.ok = false
+then.error_code = "110101"
+then.category = "invalid_input"
+
+[cases.analyzer-zero-value-rejected]
+at = ["unit"]
+writes = []
+when.operation = "zero_value"
+then.ok = false
+then.error_code = "110102"
+then.category = "invalid_input"
+
+[cases.analyzer-combining-run-limit-enforced]
+at = ["unit"]
+writes = []
+when.operation = "combining_run_limit"
+when.int_limit = 2
+then.ok = false
+then.error_code = "110104"
+then.category = "limit_exceeded"
