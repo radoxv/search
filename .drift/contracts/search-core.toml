@@ -120,3 +120,9 @@ then.ok = false
 then.error_code = "110002"
 then.category = "invalid_input"
 then.int_output = 110011
+
+[approval]
+behavior_ref = "dr2b:eeae64a5c8c9"
+assurance_ref = "dr2a:6cc010c9a0d6"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T12:16:41Z

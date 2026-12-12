@@ -140,3 +140,9 @@ then.category = "invalid_input"
 then.int_output = 110301
 then.int_secondary = 110311
 then.int_tertiary = 110313
+
+[approval]
+behavior_ref = "dr2b:c746c6c0227b"
+assurance_ref = "dr2a:ddd031950ea6"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T12:16:41Z

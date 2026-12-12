@@ -121,3 +121,9 @@ when.int_limit = 2
 then.ok = false
 then.error_code = "110104"
 then.category = "limit_exceeded"
+
+[approval]
+behavior_ref = "dr2b:3cbe4d2eb6f1"
+assurance_ref = "dr2a:fa5f2f93ac73"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T12:16:41Z
