@@ -20,8 +20,8 @@ observed acceptance by itself. Required domain receipts must be configured and
 provided through upstream interfaces; missing evidence is a blocker, not a
 waiver.
 
-Approval of `.drift/config.toml` and all 5 contracts in
-`.drift/contracts/search-*.toml` (54 cases) is owner-controlled via
+Approval of `.drift/config.toml` and all 6 contracts in
+`.drift/contracts/search-*.toml` (69 cases) is owner-controlled via
 `drift approve`. Local proof runs execute via `make drift-gate` using
 `tools/drift/bridges/drift_v/` (`make bridge-provenance`). Protected upstream
 CI workflows and owner-authenticated CLI digests (`tools/drift/cli.sha256`)

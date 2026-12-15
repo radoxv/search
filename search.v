@@ -18,7 +18,7 @@ import sync
 import sync.stdatomic
 
 // Library semantic version matching v.mod.
-pub const version = '0.1.0'
+pub const version = '0.2.0'
 
 // Fixed binary framing constants for SHYB atomic hybrid snapshots.
 pub const hybrid_magic = [u8(`S`), `H`, `Y`, `B`]!

@@ -49,12 +49,14 @@
 | `err_invalid_context` | `110214` | `.invalid_input` | Uninitialized `base.context.Context` |
 | `err_invalid_utf8` | `110215` | `.invalid_input` | Malformed UTF-8 in document body, tag, or query text |
 | `err_storage_failed` | `110216` | `.unavailable` | Underlying `storage.Store` transaction/read/write failure (including single-value `max_value_bytes` cap) |
+| `err_migration_conflict` | `110217` | `.conflict` | Invalid `ShadowBuilder` phase transition, non-monotonic journal sequence, or unquiesced `writer_quiesced_seq != applied_seq` |
 
 ## 3. Public API Surface
 
 ```v
 pub const fulltext_magic = [u8(`S`), `F`, `T`, `S`]!
 pub const fulltext_format_version = u16(1)
+pub const fulltext_format_version_v2 = u16(2)
 
 pub type DocId = u32
 
@@ -169,8 +171,34 @@ pub fn (mut s Snapshot) destroy()
 
 pub struct Index { ... }
 pub fn new_index(cfg IndexConfig) !Index
+pub fn new_index_with_profile(cfg IndexConfig, profile ctext.UnicodeProfile) !Index
 pub fn (idx &Index) clone_handle() !Index
 pub fn (idx &Index) is_valid() bool
+pub fn (idx &Index) unicode_profile() ctext.UnicodeProfile
+pub fn (idx &Index) unicode_table_hash() ![32]u8
+pub fn (idx &Index) verify_analyzer(cfg analyzer.AnalyzerConfig, profile ctext.UnicodeProfile) !
+pub fn (idx &Index) search_with_profile(ctx &bctx.Context, q &Query, expected_profile ctext.UnicodeProfile, opts SearchOptions) !SearchResult
+pub fn (idx &Index) search_text_with_profile(ctx &bctx.Context, raw_query string, mode MultiTermMode, expected_profile ctext.UnicodeProfile, opts SearchOptions) !SearchResult
+pub fn (idx &Index) search_text_filtered_with_profile(ctx &bctx.Context, raw_query string, mode MultiTermMode, allow_ids &bitset.Bitmap, expected_profile ctext.UnicodeProfile, opts SearchOptions) !SearchResult
+pub fn inspect_sfts_header(raw []u8) !SftsMetadata
+pub fn decode_bytes_with_profile(raw []u8, cfg IndexConfig, profile ctext.UnicodeProfile) !Index
+pub fn load_from_store_with_profile(ctx &bctx.Context, mut st storage.Store, key []u8, cfg IndexConfig, profile ctext.UnicodeProfile) !Index
+
+// Shadow-index migration contract (requires consumer-owned raw document source + mutation journal).
+pub enum MigrationPhase { unset, planned, backfilling, catching_up, switched, aborted }
+pub enum JournalOpKind { unset, upsert, remove }
+pub struct JournalEntry { pub: seq u64; op JournalOpKind; doc Document }
+pub struct ShadowMigrationConfig { ... }
+pub struct ShadowMigrationPlan { ... }
+pub fn plan_shadow_migration(cfg ShadowMigrationConfig) !ShadowMigrationPlan
+pub struct ShadowBuilder { ... }
+pub fn new_shadow_builder(cfg ShadowMigrationConfig) !ShadowBuilder
+pub fn (mut sb ShadowBuilder) backfill_doc(doc Document) !
+pub fn (mut sb ShadowBuilder) begin_catchup() !
+pub fn (mut sb ShadowBuilder) apply_journal_entry(entry JournalEntry) !
+pub fn (mut sb ShadowBuilder) finalize_for_switch(writer_quiesced_seq u64) !Index
+pub fn (mut sb ShadowBuilder) abort()
+pub fn (mut sb ShadowBuilder) destroy()
 pub fn (mut idx Index) prepare_add(doc Document) !PreparedDoc
 pub fn (mut idx Index) prepare_upsert(doc Document) !PreparedDoc
 pub fn (mut idx Index) commit_prepared(mut p PreparedDoc) !
@@ -207,7 +235,15 @@ pub fn (mut idx Index) destroy()
   with `.any_term` or compose `or_query`.
 - `phrase_query(raw)` analyzes `raw` preserving token position deltas
   (`pos[i] - pos[0]`), intersects term Roaring bitmaps first, then verifies
-  exact contiguous positional alignment in each candidate document.
+  exact contiguous positional alignment in each candidate document via
+  shortest-list-first monotonic galloping/leapfrog skips (zero per-document
+  allocations, signed `i64` relative deltas, bit-exact match and BM25 scores).
+- **Shadow-index migration (`ShadowBuilder`):** SFTS v1/v2 snapshots persist
+  analyzed terms, postings, and tags ONLY (`sfts_contains_raw_documents == false`).
+  Migrating between Unicode profiles or incompatible analyzer configs requires
+  a consumer-owned authoritative raw-document source, a durable monotonic
+  mutation/deletion journal, a snapshot watermark, dual-index storage quota,
+  and a writer-quiesced atomic generation cutover (`writer_quiesced_seq == applied_seq`).
 - `tag_query(tag)` matches exact UTF-8 tag strings via Roaring `Bitmap` (tags
   are not tokenized by the text analyzer) and contributes `0.0` to BM25 score
   unless combined with scoring clauses (pure tag-only queries score `1.0` per

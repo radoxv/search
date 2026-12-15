@@ -5,7 +5,7 @@
    pins (`tools/drift/cli-version`, `tools/drift/revision`). Run
    `V_C_ERROR_BUG_REPORT_DISABLED=1 make check` and confirm native CI passes on
    both Linux and Windows (`ci / ci-gate`).
-2. Confirm explicit owner approval on `.drift/config.toml` and all 5 contracts
+2. Confirm explicit owner approval on `.drift/config.toml` and all 6 contracts
    in `.drift/contracts/search-*.toml` (`drift status .drift`), then verify
    `make drift-gate` (and `bash tools/drift/run-drift.sh release` where
    authenticated CLI digest `tools/drift/cli.sha256` is provisioned).

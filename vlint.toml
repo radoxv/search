@@ -14,6 +14,7 @@ include = [
 	"fulltext/**/*.v",
 	"vector/**/*.v",
 	"quantize/**/*.v",
+	"fuzzy/**/*.v",
 	"examples/**/*.v",
 ]
 exclude = [".build/**", ".drift/**", ".drift-work/**", ".vendor/**", "tools/**", ".toolchain/**"]

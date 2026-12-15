@@ -5,9 +5,10 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-455A64?style=flat-square)](LICENSE)
 [![Sponsor](https://img.shields.io/badge/sponsor-rad--ox-EA4AAA?style=flat-square&logo=githubsponsors)](https://github.com/sponsors/rad-ox)
 
-Full-text and vector retrieval for V: versioned Unicode text analysis, BM25
-inverted indexes over Roaring bitmaps, exact (`FlatIndex`) and HNSW nearest
-neighbors, product quantization, RRF/weighted hybrid fusion, and `storage.Store`
+Full-text, fuzzy, and vector retrieval for V: versioned Unicode text analysis,
+BM25 inverted indexes over Roaring bitmaps with galloping positional skips,
+exact top-k fuzzy scanning, exact (`FlatIndex`) and HNSW nearest neighbors,
+product quantization, RRF/weighted hybrid fusion, and `storage.Store`
 persistence.
 
 - **Configurable ranking & metrics:** tokenizer rules, BM25 parameters, vector metric, zero-norm handling, HNSW parameters, PQ subspaces, and fusion weights are passed explicitly; `.unset` values return errors.
@@ -134,15 +135,16 @@ quantization, and `storage.Store` persistence (verified leak-free under
 | Module | Import | Summary |
 | :--- | :--- | :--- |
 | [Search](docs/modules/search.md) | `import search` | `evaluate_at_k` (`recall@k`/`precision@k`), RRF and weighted `fuse`, transactional `HybridIndex` |
-| [Analyzer](docs/modules/analyzer.md) | `import search.analyzer` | Versioned Unicode `Analyzer`, `fingerprint()`, tokenization, case folding, bounded stopwords, `TokenStream` |
-| [Full-Text](docs/modules/fulltext.md) | `import search.fulltext` | Thread-safe inverted `Index` with Roaring postings, boolean/phrase/tag `Query`, Okapi BM25, `Snapshot` |
+| [Analyzer](docs/modules/analyzer.md) | `import search.analyzer` | Versioned Unicode `Analyzer` (`.u16_0` / `.u18_0`), `fingerprint_for()`, tokenization, case folding, bounded stopwords, `TokenStream` |
+| [Full-Text](docs/modules/fulltext.md) | `import search.fulltext` | Thread-safe inverted `Index` with Roaring postings, galloping phrase queries, BM25, `Snapshot`, SFTS v1/v2, `ShadowBuilder` migration contract |
+| [Fuzzy](docs/modules/fuzzy.md) | `import search.fuzzy` | Exact dynamic-threshold top-k fuzzy `Index` over `.bytes`/`.codepoints`/`.graphemes` backed by `kernels.edit` Myers64 & Ukkonen |
 | [Vector](docs/modules/vector.md) | `import search.vector` | `Metric` (L2²/L2/cosine/dot), exact `FlatIndex`, thread-safe `HnswIndex` with Roaring filters and `compact` |
 | [Quantize](docs/modules/quantize.md) | `import search.quantize` | Product Quantization `QuantizedIndex` with seeded k-means++ training, ADC search, and `storage.Store` snapshots |
 
 ## Scope & Limits
 
-- **Approximate vs exact:** `HnswIndex` and `QuantizedIndex` trade exactness for speed and memory; measure `recall@k` against `FlatIndex` for your corpus.
-- **Unicode segmentation scope:** text analysis uses pinned Unicode 16.0.0 normalization from `codec.text` and does not bundle full CLDR/ICU dictionary segmentation.
+- **Approximate vs exact:** `HnswIndex` and `QuantizedIndex` trade exactness for speed and memory; measure `recall@k` against `FlatIndex` for your corpus. `fuzzy.Index` is exact top-k Levenshtein.
+- **Unicode segmentation & shadow rebuilds:** text analysis supports frozen Unicode 16.0.0 and explicit Unicode 18.0.0 profiles from `codec.text` without bundling full CLDR/ICU dictionary segmentation; cross-profile SFTS shadow rebuilds require a consumer-owned raw-document source and mutation/deletion journal (`fulltext.ShadowBuilder`).
 
 ## Documentation
 
@@ -154,8 +156,8 @@ quantization, and `storage.Store` persistence (verified leak-free under
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (5 contracts / 54
-cases, all owner-approved). Install dependencies in `~/.vmodules` or as sibling
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (6 contracts / 69
+cases). Install dependencies in `~/.vmodules` or as sibling
 checkouts.
 
 ```sh

@@ -1,8 +1,8 @@
 # AGENTS.md — radoxv/search
 
-Explicit-policy V 0.5.3 full-text and vector retrieval library (pin:
+Explicit-policy V 0.5.3 full-text, fuzzy, and vector retrieval library (pin:
 `tools/v-commit`). Support default GC and `-gc none`. `search.v` is the root
-module; `analyzer`, `fulltext`, `vector`, and `quantize` are submodules.
+module; `analyzer`, `fulltext`, `fuzzy`, `vector`, and `quantize` are submodules.
 
 ## Read only what the change needs
 
@@ -24,11 +24,13 @@ module; `analyzer`, `fulltext`, `vector`, and `quantize` are submodules.
   `radoxv/collections`, `radoxv/tasks`) are the **only** allowed external
   runtime dependencies; `drift_v`, `vlib/log`, and every peer/downstream module
   are forbidden in production. Always use qualified imports
-  (`search.analyzer`, `search.fulltext`, `search.vector`, `search.quantize`)
+  (`search.analyzer`, `search.fulltext`, `search.fuzzy`, `search.vector`,
+  `search.quantize`)
   and canonical `import base.context as bctx`. Run `make check-imports`.
 - Disjoint error code range: `110000..111999` (`search` `110000..110099`,
   `search.analyzer` `110100..110199`, `search.fulltext` `110200..110299`,
-  `search.vector` `110300..110399`, `search.quantize` `110400..110499`), always
+  `search.vector` `110300..110399`, `search.quantize` `110400..110499`,
+  `search.fuzzy` `110500..110599`), always
   constructed via `errors.new_literal(...)`.
 - Fail closed on `.unset` policies, zero values, invalid IDs (`0`), dimension
   mismatches, `NaN`/`Inf`, zero-norm cosine under `.reject`, untrained PQ

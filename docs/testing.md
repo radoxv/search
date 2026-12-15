@@ -20,7 +20,7 @@ and owner-controlled DRIFT gates.
 | `make tsan` | `fulltext/fulltext_test.v`, `vector/vector_test.v`, `search_test.v` under `-gc none` with GCC ThreadSanitizer and `setarch -R` | 0 data races reported |
 | `make lint` | Complete schema v2 policy in `vlint.toml` (`version = 2`, `gc_none = true`, `v_version = "0.5.3"`) | 0 errors and **0 warnings** |
 | `make drift-check` | `.drift/` config, profile, and 5 module contracts | `drift check .drift` passes with 0 findings |
-| `make drift-gate` | Local development DRIFT gate (`bridge-provenance` + `tools/drift/tests/` + contract mutants) | All 5 contracts `verified` and mutants `killed` (owner approval required before green release status) |
+| `make drift-gate` | Local development DRIFT gate (`bridge-provenance` + `tools/drift/tests/` + contract mutants) | All 6 contracts `verified` and mutants `killed` (owner approval required before green release status) |
 | `make bridge-provenance` | `tools/drift/bridges/drift_v/PROVENANCE.sha256` | All vendored bridge SHA-256 digests match |
 
 ## Test Categories Required per Module

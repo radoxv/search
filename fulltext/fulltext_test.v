@@ -3,6 +3,7 @@ module fulltext
 import base.context as bctx
 import base.errors
 import codec
+import codec.text as ctext
 import collections.bitset
 import collections.hash
 import math
@@ -1018,4 +1019,479 @@ fn test_closed_clone_handle_max_u32_and_robertson_negative_threshold() ! {
 		assert errors.code_of(err) == err_closed
 		errors.destroy_error(err)
 	}
+}
+
+fn decode_hex_bytes(hex string) []u8 {
+	n := hex.len / 2
+	mut out := []u8{len: n, cap: n}
+	for i in 0 .. n {
+		hi := hex[i * 2]
+		lo := hex[i * 2 + 1]
+		hv := if hi >= `0` && hi <= `9` { hi - `0` } else { hi - `a` + 10 }
+		lv := if lo >= `0` && lo <= `9` { lo - `0` } else { lo - `a` + 10 }
+		out[i] = (hv << 4) | lv
+	}
+	return out
+}
+
+fn test_sfts_v010_legacy_compat_u18_v2_and_profile_guards() ! {
+	// Frozen CRC32C-verified v0.1.0 SFTS v1 snapshot captured at HEAD dde692a.
+	frozen_hex := '4344434601010000fc000000534654530100928ff027360b8ac4020300000000000000060000000000000002000000050000000200000001000000030000000200000003000000040000006869676801000000010000000100000001000000020000000800000070726573737572650200000001000000010000000100000003000000020000000100000001000000020000000500000076616c7665010000000100000001000000010000000400000006000000626f696c65720100000002000000010000000100000001000000030000006c6f6701000000020000000100000001000000030000000400000070726f64010000000100000003000000646576010000000200000095072560'
+	mut legacy_blob := decode_hex_bytes(frozen_hex)
+	defer {
+		unsafe { legacy_blob.free() }
+	}
+	meta_v1 := inspect_sfts_header(legacy_blob)!
+	assert meta_v1.format_version == fulltext_format_version
+	assert meta_v1.unicode_profile == .u16_0
+	assert meta_v1.analyzer_fingerprint == u64(0xc48a0b3627f08f92)
+	assert meta_v1.doc_count == 2 && meta_v1.term_count == 5 && meta_v1.tag_count == 2
+
+	mut sw := ['the']
+	defer {
+		unsafe { (&array(&sw)).free() }
+	}
+	legacy_az := analyzer.AnalyzerConfig{
+		version:            .v1
+		tokenizer:          .unicode_word
+		normalize:          .nfc
+		case_fold:          .ascii_lower
+		min_token_bytes:    1
+		max_token_bytes:    64
+		max_tokens_per_doc: 64
+		max_input_bytes:    4096
+		max_output_bytes:   8192
+		max_combining_run:  16
+		max_stopwords:      8
+		stopwords:          sw
+		stopword_seed:      hash.HashSeed{ k0: 1, k1: 2 }
+	}
+	legacy_cfg := IndexConfig{
+		analyzer:            legacy_az
+		positions:           .with_positions
+		bm25:                Bm25Params{ k1: 1.2, b: 0.75, idf_mode: .lucene_non_negative }
+		tie_break:           .doc_id_asc
+		max_docs:            16
+		max_terms:           64
+		max_tags:            16
+		query_limits:        QueryLimits{ max_nodes: 32, max_depth: 8, max_text_bytes: 1024 }
+		max_containers:      16
+		memory_budget_bytes: 1048576
+		hash_seed:           hash.HashSeed{ k0: 3, k1: 4 }
+		checksum:            codec.ChecksumPolicy.crc32c
+	}
+
+	// Opening v0.1.0 blob under .u16_0 succeeds and preserves exact query behavior.
+	mut idx16 := decode_bytes(legacy_blob, legacy_cfg)!
+	defer {
+		idx16.destroy()
+	}
+	assert idx16.unicode_profile() == .u16_0
+	assert idx16.analyzer_fingerprint() == u64(0xc48a0b3627f08f92)
+	bg := bctx.background()
+	mut r_p := idx16.search_text_with_profile(&bg, 'pressure', .all_terms, .u16_0, SearchOptions{
+		top_k:     5
+		threshold: .none_threshold
+	})!
+	assert r_p.len() == 2
+	r_p.destroy()
+
+	// Re-encoding a .u16_0 index reproduces the frozen v0.1.0 SFTS v1 blob bit-for-bit.
+	reenc := idx16.encode_bytes()!
+	defer {
+		unsafe { reenc.free() }
+	}
+	assert reenc == legacy_blob
+	remeta := inspect_sfts_header(reenc)!
+	assert remeta.format_version == fulltext_format_version
+	assert remeta.unicode_profile == .u16_0
+
+	// Opening v0.1.0 SFTS v1 blob under .u18_0 fails closed with err_analyzer_mismatch (110211).
+	if mut bad := decode_bytes_with_profile(legacy_blob, legacy_cfg, .u18_0) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_analyzer_mismatch
+		assert errors.category_of(err) == .conflict
+		errors.destroy_error(err)
+	}
+
+	// Query-time profile guard fails closed with 110211 on divergence and 110201 on .unset.
+	if mut badq := idx16.search_text_with_profile(&bg, 'pressure', .all_terms, .u18_0,
+		SearchOptions{
+			top_k:     5
+			threshold: .none_threshold
+		})
+	{
+		badq.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_analyzer_mismatch
+		errors.destroy_error(err)
+	}
+	if mut badq2 := idx16.search_text_with_profile(&bg, 'pressure', .all_terms, .unset,
+		SearchOptions{
+			top_k:     5
+			threshold: .none_threshold
+		})
+	{
+		badq2.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	idx16.verify_analyzer(legacy_az, .u16_0)!
+	if _ := idx16.verify_analyzer(legacy_az, .u18_0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_analyzer_mismatch
+		errors.destroy_error(err)
+	}
+
+	// Build a .u18_0 index with NFKC, verify U+A7F1 -> 's', SFTS v2 round-trip, and Snapshot profile parity.
+	nfkc_cfg := IndexConfig{
+		...legacy_cfg
+		analyzer: analyzer.AnalyzerConfig{
+			...legacy_az
+			normalize: .nfkc
+		}
+	}
+	mut idx18 := new_index_with_profile(nfkc_cfg, .u18_0)!
+	defer {
+		idx18.destroy()
+	}
+	assert idx18.unicode_profile() == .u18_0
+	body_u18 := 'ga\xea\x9f\xb1'
+	idx18.add(Document{ id: 1, body: body_u18 })!
+	mut r18 := idx18.search_text_with_profile(&bg, 'gas', .all_terms, .u18_0, SearchOptions{
+		top_k:     5
+		threshold: .none_threshold
+	})!
+	assert r18.len() == 1 && r18.at(0)!.doc_id == 1
+	r18.destroy()
+
+	// Snapshot preserves .u18_0 profile and rejects .u16_0 query guard.
+	mut snap18 := idx18.snapshot()!
+	defer {
+		snap18.destroy()
+	}
+	assert snap18.unicode_profile() == .u18_0
+	snap18.verify_analyzer(nfkc_cfg.analyzer, .u18_0)!
+	if mut bads := snap18.search_text_with_profile(&bg, 'gas', .all_terms, .u16_0, SearchOptions{
+		top_k:     5
+		threshold: .none_threshold
+	})
+	{
+		bads.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_analyzer_mismatch
+		errors.destroy_error(err)
+	}
+
+	// SFTS v2 encode/decode + store round-trip + table_hash tamper rejection (110211).
+	raw18 := idx18.encode_bytes()!
+	defer {
+		unsafe { raw18.free() }
+	}
+	meta18 := inspect_sfts_header(raw18)!
+	assert meta18.format_version == fulltext_format_version_v2
+	assert meta18.unicode_profile == .u18_0
+	expected_h18 := ctext.UnicodeProfile.u18_0.table_hash()!
+	assert hashes_equal_32(meta18.unicode_table_hash, expected_h18)
+
+	mut reloaded18 := decode_bytes_with_profile(raw18, nfkc_cfg, .u18_0)!
+	defer {
+		reloaded18.destroy()
+	}
+	mut rr18 := reloaded18.search_text_with_profile(&bg, 'gas', .all_terms, .u18_0, SearchOptions{
+		top_k:     5
+		threshold: .none_threshold
+	})!
+	assert rr18.len() == 1 && rr18.at(0)!.doc_id == 1
+	rr18.destroy()
+
+	// Opening SFTS v2 (.u18_0) with .u16_0 fails closed with 110211.
+	if mut bad16 := decode_bytes(raw18, nfkc_cfg) {
+		bad16.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_analyzer_mismatch
+		errors.destroy_error(err)
+	}
+
+	// Re-framed SFTS v2 blob with tampered table_hash byte fails closed with 110211.
+	limits := fulltext_codec_limits(u64(raw18.len))
+	frame18, _ := codec.decode_frame(raw18, .crc32c, limits)!
+	mut tampered_payload := clone_bytes(frame18.payload)
+	defer {
+		unsafe { tampered_payload.free() }
+	}
+	tampered_payload[16] ^= u8(0x01)
+	tampered_frame := wrap_sfts_frame(tampered_payload)!
+	defer {
+		unsafe { tampered_frame.free() }
+	}
+	if mut badh := decode_bytes_with_profile(tampered_frame, nfkc_cfg, .u18_0) {
+		badh.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_analyzer_mismatch
+		errors.destroy_error(err)
+	}
+
+	// Non-canonical SFTS v2 declaring .u16_0 is rejected as err_corrupt.
+	mut noncanon_payload := clone_bytes(frame18.payload)
+	defer {
+		unsafe { noncanon_payload.free() }
+	}
+	noncanon_payload[15] = u8(ctext.UnicodeProfile.u16_0)
+	noncanon_frame := wrap_sfts_frame(noncanon_payload)!
+	defer {
+		unsafe { noncanon_frame.free() }
+	}
+	if mut badnc := decode_bytes_with_profile(noncanon_frame, nfkc_cfg, .u16_0) {
+		badnc.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt
+		errors.destroy_error(err)
+	}
+
+	// Filtered profile-guarded search on Index and Snapshot.
+	mut allow := bitset.new_bitmap(bitset.BitmapConfig{ max_containers: 16 })!
+	defer {
+		allow.destroy()
+	}
+	bitmap_add_u32(mut allow, 1)!
+	mut rf_ok := idx18.search_text_filtered_with_profile(&bg, 'gas', .all_terms, &allow,
+		.u18_0, SearchOptions{
+			top_k:     5
+			threshold: .none_threshold
+		})!
+	assert rf_ok.len() == 1 && rf_ok.at(0)!.doc_id == 1
+	rf_ok.destroy()
+	if mut rf_bad := idx18.search_text_filtered_with_profile(&bg, 'gas', .all_terms, &allow,
+		.u16_0, SearchOptions{
+			top_k:     5
+			threshold: .none_threshold
+		})
+	{
+		rf_bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_analyzer_mismatch
+		errors.destroy_error(err)
+	}
+	mut srf_ok := snap18.search_text_filtered_with_profile(&bg, 'gas', .all_terms, &allow,
+		.u18_0, SearchOptions{
+			top_k:     5
+			threshold: .none_threshold
+		})!
+	assert srf_ok.len() == 1
+	srf_ok.destroy()
+	if mut srf_bad := snap18.search_text_filtered_with_profile(&bg, 'gas', .all_terms,
+		&allow, .u16_0, SearchOptions{
+			top_k:     5
+			threshold: .none_threshold
+		})
+	{
+		srf_bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_analyzer_mismatch
+		errors.destroy_error(err)
+	}
+
+	// SFTS v2 snapshot at rev == max_u64 rejects mutations without wraparound.
+	mut maxrev_payload := clone_bytes(frame18.payload)
+	defer {
+		unsafe { maxrev_payload.free() }
+	}
+	put_u64_le(mut maxrev_payload, 48, max_u64)
+	maxrev_frame := wrap_sfts_frame(maxrev_payload)!
+	defer {
+		unsafe { maxrev_frame.free() }
+	}
+	mut idx_maxrev := decode_bytes_with_profile(maxrev_frame, nfkc_cfg, .u18_0)!
+	defer {
+		idx_maxrev.destroy()
+	}
+	assert idx_maxrev.revision() == max_u64
+	if _ := idx_maxrev.add(Document{ id: 9, body: 'overflow' }) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	if _ := idx_maxrev.remove(1) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert idx_maxrev.revision() == max_u64 && idx_maxrev.doc_count() == 1
+}
+
+fn test_shadow_migration_contract_quota_catchup_and_cutover() ! {
+	src_az := analyzer.AnalyzerConfig{
+		...make_az_cfg([]string{})
+		normalize: .nfkc
+	}
+	dst_cfg := IndexConfig{
+		...make_ft_cfg(.with_positions, .doc_id_asc, 1048576, []string{})
+		analyzer: src_az
+	}
+	// 1. Quota failure before starting shadow rebuild (including SFTS v2 framing overhead).
+	tiny_target_cfg := IndexConfig{
+		...dst_cfg
+		memory_budget_bytes: 64
+	}
+	tight_mig := ShadowMigrationConfig{
+		source_analyzer:         src_az
+		source_profile:          .u16_0
+		target_config:           tiny_target_cfg
+		target_profile:          .u18_0
+		watermark_seq:           10
+		max_catchup_entries:     8
+		source_index_bytes:      59
+		available_storage_bytes: 123
+	}
+	if _ := plan_shadow_migration(tight_mig) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	// 2. Identical source and target (profile + fingerprint) fails closed.
+	same_mig := ShadowMigrationConfig{
+		source_analyzer:         src_az
+		source_profile:          .u16_0
+		target_config:           dst_cfg
+		target_profile:          .u16_0
+		watermark_seq:           10
+		max_catchup_entries:     8
+		source_index_bytes:      4096
+		available_storage_bytes: 4194304
+	}
+	if _ := plan_shadow_migration(same_mig) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// 3. Valid plan honestly declares C4/D7 consumer prerequisites.
+	mig_cfg := ShadowMigrationConfig{
+		source_analyzer:         src_az
+		source_profile:          .u16_0
+		target_config:           dst_cfg
+		target_profile:          .u18_0
+		watermark_seq:           10
+		max_catchup_entries:     4
+		source_index_bytes:      4096
+		available_storage_bytes: 4194304
+	}
+	plan := plan_shadow_migration(mig_cfg)!
+	assert !plan.sfts_contains_raw_documents
+	assert plan.requires_raw_document_source
+	assert plan.requires_mutation_journal
+	assert plan.source_profile == .u16_0 && plan.target_profile == .u18_0
+	assert plan.source_fingerprint != plan.target_fingerprint
+	assert !hashes_equal_32(plan.source_table_hash, plan.target_table_hash)
+
+	// 4. Full lifecycle: backfill raw docs -> catch-up journal -> unquiesced reject -> atomic switch.
+	mut live_u16 := new_index_with_profile(dst_cfg, .u16_0)!
+	defer {
+		live_u16.destroy()
+	}
+	raw_u18_doc := 'ga\xea\x9f\xb1'
+	live_u16.add(Document{ id: 1, body: raw_u18_doc })!
+	live_u16.add(Document{ id: 2, body: 'pressure sensor' })!
+
+	mut sb := new_shadow_builder(mig_cfg)!
+	defer {
+		sb.destroy()
+	}
+	assert sb.phase() == .backfilling
+	sb.backfill_doc(Document{ id: 1, body: raw_u18_doc })!
+	sb.backfill_doc(Document{ id: 2, body: 'pressure sensor' })!
+	assert sb.backfilled_count() == 2
+
+	sb.begin_catchup()!
+	assert sb.phase() == .catching_up
+	// Pre-watermark entry ignored without advancing applied_seq or catchup count.
+	sb.apply_journal_entry(JournalEntry{
+		seq: 9
+		op:  .remove
+		doc: Document{ id: 1 }
+	})!
+	assert sb.applied_seq() == 10 && sb.catchup_applied() == 0
+
+	// Post-watermark journal entries: upsert doc 3, remove doc 2.
+	sb.apply_journal_entry(JournalEntry{
+		seq: 11
+		op:  .upsert
+		doc: Document{ id: 3, body: 'boiler alert' }
+	})!
+	sb.apply_journal_entry(JournalEntry{
+		seq: 12
+		op:  .remove
+		doc: Document{ id: 2 }
+	})!
+	assert sb.applied_seq() == 12 && sb.catchup_applied() == 2
+
+	// Non-monotonic sequence fails closed.
+	if _ := sb.apply_journal_entry(JournalEntry{
+		seq: 12
+		op:  .upsert
+		doc: Document{ id: 4, body: 'dup' }
+	})
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_migration_conflict
+		errors.destroy_error(err)
+	}
+
+	// Unquiesced writer sequence (new write at seq 13 not yet replayed) fails closed, keeping sb usable.
+	if mut bad_sw := sb.finalize_for_switch(13) {
+		bad_sw.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_migration_conflict
+		errors.destroy_error(err)
+	}
+	sb.apply_journal_entry(JournalEntry{
+		seq: 13
+		op:  .upsert
+		doc: Document{ id: 4, body: 'late write preserved' }
+	})!
+	mut switched := sb.finalize_for_switch(13)!
+	defer {
+		switched.destroy()
+	}
+	assert sb.phase() == .switched
+	assert switched.unicode_profile() == .u18_0
+	assert switched.doc_count() == 3
+	assert !switched.contains(2) && switched.contains(4)
+
+	bg := bctx.background()
+	mut res_gas := switched.search_text_with_profile(&bg, 'gas', .all_terms, .u18_0, SearchOptions{
+		top_k:     5
+		threshold: .none_threshold
+	})!
+	assert res_gas.len() == 1 && res_gas.at(0)!.doc_id == 1
+	res_gas.destroy()
+
+	// 5. Abort mid-rebuild leaves live source completely untouched and leaks zero memory.
+	mut sb_abort := new_shadow_builder(mig_cfg)!
+	sb_abort.backfill_doc(Document{ id: 1, body: raw_u18_doc })!
+	sb_abort.abort()
+	assert sb_abort.phase() == .aborted
+	sb_abort.destroy()
+	sb_abort.destroy()
+	assert live_u16.doc_count() == 2
 }

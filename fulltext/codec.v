@@ -3,9 +3,133 @@ module fulltext
 import base.context as bctx
 import base.errors
 import codec
+import codec.text as ctext
 import collections.bitset
 import storage
 import storage.pages
+
+const sfts_v1_header_bytes = 43
+const sfts_v2_header_bytes = 76
+
+// SftsMetadata describes the CRC32C-verified header of an encoded SFTS v1 or v2 snapshot.
+// SFTS snapshots persist analyzed terms, postings, and tags only — never raw source documents.
+pub struct SftsMetadata {
+pub:
+	format_version       u16
+	analyzer_fingerprint u64
+	unicode_profile      ctext.UnicodeProfile
+	unicode_table_hash   [32]u8
+	positions            PositionsPolicy
+	revision             u64
+	total_tokens         u64
+	doc_count            u32
+	term_count           u32
+	tag_count            u32
+}
+
+fn parse_sfts_header(payload []u8) !(SftsMetadata, int) {
+	if payload.len < sfts_v1_header_bytes {
+		return errors.new_literal(err_corrupt, .corrupt, 'SFTS header truncated')
+	}
+	if payload[0] != fulltext_magic[0] || payload[1] != fulltext_magic[1]
+		|| payload[2] != fulltext_magic[2] || payload[3] != fulltext_magic[3] {
+		return errors.new_literal(err_corrupt, .corrupt, 'invalid SFTS magic')
+	}
+	ver := read_u16_le(payload, 4)
+	stored_fp := read_u64_le(payload, 6)
+	stored_pos_u8 := payload[14]
+	if stored_pos_u8 != u8(PositionsPolicy.term_freq_only)
+		&& stored_pos_u8 != u8(PositionsPolicy.with_positions) {
+		return errors.new_literal(err_corrupt, .corrupt, 'invalid SFTS positions policy')
+	}
+	stored_pos := unsafe { PositionsPolicy(stored_pos_u8) }
+	if ver == fulltext_format_version {
+		u16_hash := ctext.UnicodeProfile.u16_0.table_hash() or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_corrupt, .corrupt, 'failed to resolve u16_0 table hash')
+		}
+		rev := read_u64_le(payload, 15)
+		total_tokens := read_u64_le(payload, 23)
+		doc_count_u32 := read_u32_le(payload, 31)
+		term_count_u32 := read_u32_le(payload, 35)
+		tag_count_u32 := read_u32_le(payload, 39)
+		if rev == 0 {
+			return errors.new_literal(err_corrupt, .corrupt, 'SFTS revision must be >= 1')
+		}
+		return SftsMetadata{
+			format_version:       ver
+			analyzer_fingerprint: stored_fp
+			unicode_profile:      .u16_0
+			unicode_table_hash:   u16_hash
+			positions:            stored_pos
+			revision:             rev
+			total_tokens:         total_tokens
+			doc_count:            doc_count_u32
+			term_count:           term_count_u32
+			tag_count:            tag_count_u32
+		}, sfts_v1_header_bytes
+	}
+	if ver == fulltext_format_version_v2 {
+		if payload.len < sfts_v2_header_bytes {
+			return errors.new_literal(err_corrupt, .corrupt, 'SFTS v2 header truncated')
+		}
+		prof_u8 := payload[15]
+		// SFTS v2 is canonical for post-legacy profiles (.u18_0); .u16_0 canonically uses SFTS v1.
+		if prof_u8 != u8(ctext.UnicodeProfile.u18_0) {
+			return errors.new_literal(err_corrupt, .corrupt, 'invalid or non-canonical SFTS v2 unicode profile')
+		}
+		stored_prof := unsafe { ctext.UnicodeProfile(prof_u8) }
+		mut stored_hash := [32]u8{}
+		for i in 0 .. 32 {
+			stored_hash[i] = payload[16 + i]
+		}
+		rev := read_u64_le(payload, 48)
+		total_tokens := read_u64_le(payload, 56)
+		doc_count_u32 := read_u32_le(payload, 64)
+		term_count_u32 := read_u32_le(payload, 68)
+		tag_count_u32 := read_u32_le(payload, 72)
+		if rev == 0 {
+			return errors.new_literal(err_corrupt, .corrupt, 'SFTS revision must be >= 1')
+		}
+		return SftsMetadata{
+			format_version:       ver
+			analyzer_fingerprint: stored_fp
+			unicode_profile:      stored_prof
+			unicode_table_hash:   stored_hash
+			positions:            stored_pos
+			revision:             rev
+			total_tokens:         total_tokens
+			doc_count:            doc_count_u32
+			term_count:           term_count_u32
+			tag_count:            tag_count_u32
+		}, sfts_v2_header_bytes
+	}
+	return errors.new_literal(err_corrupt, .corrupt, 'unsupported SFTS format version')
+}
+
+// inspect_sfts_header verifies CRC32C framing and returns the decoded SFTS v1/v2 metadata
+// header without allocating or loading postings (useful for pre-open profile inspection).
+pub fn inspect_sfts_header(raw []u8) !SftsMetadata {
+	if raw.len < codec.frame_header_bytes + codec.frame_checksum_bytes {
+		return errors.new_literal(err_corrupt, .corrupt, 'SFTS payload too short')
+	}
+	limits := fulltext_codec_limits(u64(raw.len))
+	frame, consumed := codec.decode_frame(raw, .crc32c, limits) or { return map_codec_err(err) }
+	if consumed != raw.len {
+		return errors.new_literal(err_corrupt, .corrupt, 'SFTS trailing bytes after frame')
+	}
+	meta, _ := parse_sfts_header(frame.payload)!
+	return meta
+}
+
+fn hashes_equal_32(a [32]u8, b [32]u8) bool {
+	for i in 0 .. 32 {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
 
 fn fulltext_codec_limits(max_bytes u64) codec.Limits {
 	lim := if max_bytes < 4096 { u64(4096) } else { max_bytes }
@@ -171,7 +295,10 @@ pub fn (idx &Index) encode_bytes() ![]u8 {
 		return errors.new_literal(err_closed, .closed, 'index is closed')
 	}
 	d := &st.data
-	mut exact_len := 43 + d.live_doc_count * 8
+	prof := d.az.unicode_profile()
+	is_v2 := prof != .u16_0
+	header_len := if is_v2 { sfts_v2_header_bytes } else { sfts_v1_header_bytes }
+	mut exact_len := header_len + d.live_doc_count * 8
 	for term in d.terms {
 		if !term.live {
 			continue
@@ -195,15 +322,36 @@ pub fn (idx &Index) encode_bytes() ![]u8 {
 	payload[1] = fulltext_magic[1]
 	payload[2] = fulltext_magic[2]
 	payload[3] = fulltext_magic[3]
-	put_u16_le(mut payload, 4, fulltext_format_version)
-	put_u64_le(mut payload, 6, d.az.fingerprint())
-	payload[14] = u8(d.positions)
-	put_u64_le(mut payload, 15, st.rev)
-	put_u64_le(mut payload, 23, d.total_tokens)
-	put_u32_le(mut payload, 31, u32(d.live_doc_count))
-	put_u32_le(mut payload, 35, u32(d.live_term_count))
-	put_u32_le(mut payload, 39, u32(d.live_tag_count))
-	mut pos := 43
+	mut pos := 0
+	if is_v2 {
+		tbl_hash := d.az.unicode_table_hash() or {
+			unsafe { payload.free() }
+			return map_analyzer_err(err)
+		}
+		put_u16_le(mut payload, 4, fulltext_format_version_v2)
+		put_u64_le(mut payload, 6, d.az.fingerprint())
+		payload[14] = u8(d.positions)
+		payload[15] = u8(prof)
+		for i in 0 .. 32 {
+			payload[16 + i] = tbl_hash[i]
+		}
+		put_u64_le(mut payload, 48, st.rev)
+		put_u64_le(mut payload, 56, d.total_tokens)
+		put_u32_le(mut payload, 64, u32(d.live_doc_count))
+		put_u32_le(mut payload, 68, u32(d.live_term_count))
+		put_u32_le(mut payload, 72, u32(d.live_tag_count))
+		pos = sfts_v2_header_bytes
+	} else {
+		put_u16_le(mut payload, 4, fulltext_format_version)
+		put_u64_le(mut payload, 6, d.az.fingerprint())
+		payload[14] = u8(d.positions)
+		put_u64_le(mut payload, 15, st.rev)
+		put_u64_le(mut payload, 23, d.total_tokens)
+		put_u32_le(mut payload, 31, u32(d.live_doc_count))
+		put_u32_le(mut payload, 35, u32(d.live_term_count))
+		put_u32_le(mut payload, 39, u32(d.live_tag_count))
+		pos = sfts_v1_header_bytes
+	}
 	for doc in d.docs {
 		if !doc.live {
 			continue
@@ -266,9 +414,13 @@ pub fn (idx &Index) encode_bytes() ![]u8 {
 	return res
 }
 
-// decode_bytes validates SFTS framing, checksum, and analyzer fingerprint parity against cfg.
-pub fn decode_bytes(raw []u8, cfg IndexConfig) !Index {
+// decode_bytes_with_profile validates SFTS v1/v2 framing, CRC32C checksum, UnicodeProfile,
+// UCD table_hash, PositionsPolicy, and analyzer fingerprint parity against (cfg, profile).
+// Legacy SFTS v1 payloads are accepted strictly under .u16_0 and fail closed with
+// err_analyzer_mismatch (110211) under any other profile.
+pub fn decode_bytes_with_profile(raw []u8, cfg IndexConfig, profile ctext.UnicodeProfile) !Index {
 	cfg.validate()!
+	validate_fulltext_profile(profile)!
 	if raw.len < codec.frame_header_bytes + codec.frame_checksum_bytes {
 		return errors.new_literal(err_corrupt, .corrupt, 'SFTS payload too short')
 	}
@@ -278,35 +430,21 @@ pub fn decode_bytes(raw []u8, cfg IndexConfig) !Index {
 		return errors.new_literal(err_corrupt, .corrupt, 'SFTS trailing bytes after frame')
 	}
 	payload := frame.payload
-	if payload.len < 43 {
-		return errors.new_literal(err_corrupt, .corrupt, 'SFTS header truncated')
+	meta, header_len := parse_sfts_header(payload)!
+	expected_fp := cfg.analyzer.fingerprint_for(profile) or { return map_analyzer_err(err) }
+	expected_hash := profile.table_hash() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid unicode profile')
 	}
-	if payload[0] != fulltext_magic[0] || payload[1] != fulltext_magic[1]
-		|| payload[2] != fulltext_magic[2] || payload[3] != fulltext_magic[3] {
-		return errors.new_literal(err_corrupt, .corrupt, 'invalid SFTS magic')
+	if meta.unicode_profile != profile || !hashes_equal_32(meta.unicode_table_hash, expected_hash)
+		|| meta.analyzer_fingerprint != expected_fp || meta.positions != cfg.positions {
+		return errors.new_literal(err_analyzer_mismatch, .conflict, 'SFTS analyzer profile, table hash, fingerprint, or positions policy mismatch')
 	}
-	ver := read_u16_le(payload, 4)
-	if ver != fulltext_format_version {
-		return errors.new_literal(err_corrupt, .corrupt, 'unsupported SFTS format version')
-	}
-	stored_fp := read_u64_le(payload, 6)
-	stored_pos_u8 := payload[14]
-	if stored_pos_u8 != u8(PositionsPolicy.term_freq_only)
-		&& stored_pos_u8 != u8(PositionsPolicy.with_positions) {
-		return errors.new_literal(err_corrupt, .corrupt, 'invalid SFTS positions policy')
-	}
-	expected_fp := cfg.analyzer.fingerprint() or { return map_analyzer_err(err) }
-	if stored_fp != expected_fp || stored_pos_u8 != u8(cfg.positions) {
-		return errors.new_literal(err_analyzer_mismatch, .conflict, 'SFTS analyzer fingerprint or positions policy mismatch')
-	}
-	rev := read_u64_le(payload, 15)
-	total_tokens := read_u64_le(payload, 23)
-	doc_count_u32 := read_u32_le(payload, 31)
-	term_count_u32 := read_u32_le(payload, 35)
-	tag_count_u32 := read_u32_le(payload, 39)
-	if rev == 0 {
-		return errors.new_literal(err_corrupt, .corrupt, 'SFTS revision must be >= 1')
-	}
+	rev := meta.revision
+	total_tokens := meta.total_tokens
+	doc_count_u32 := meta.doc_count
+	term_count_u32 := meta.term_count
+	tag_count_u32 := meta.tag_count
 	if doc_count_u32 > u32(cfg.max_docs) || term_count_u32 > u32(cfg.max_terms)
 		|| tag_count_u32 > u32(cfg.max_tags) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'SFTS counts exceed configured IndexConfig bounds')
@@ -314,7 +452,7 @@ pub fn decode_bytes(raw []u8, cfg IndexConfig) !Index {
 	doc_count := int(doc_count_u32)
 	term_count := int(term_count_u32)
 	tag_count := int(tag_count_u32)
-	min_payload := u64(43) + u64(doc_count) * 8 + u64(term_count) * 17 + u64(tag_count) * 13
+	min_payload := u64(header_len) + u64(doc_count) * 8 + u64(term_count) * 17 + u64(tag_count) * 13
 	if min_payload > u64(payload.len) {
 		return errors.new_literal(err_corrupt, .corrupt, 'SFTS counts exceed payload length')
 	}
@@ -323,7 +461,7 @@ pub fn decode_bytes(raw []u8, cfg IndexConfig) !Index {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'SFTS exceeds memory_budget_bytes')
 	}
 
-	mut st := new_fulltext_state(cfg)!
+	mut st := new_fulltext_state_with_profile(cfg, profile)!
 	mut ok := false
 	defer {
 		if !ok {
@@ -350,7 +488,7 @@ pub fn decode_bytes(raw []u8, cfg IndexConfig) !Index {
 		}
 	}
 
-	mut pos := 43
+	mut pos := header_len
 	mut sum_doc_len := u64(0)
 	if doc_count > 0 {
 		st.data.docs = []DocEntry{cap: doc_count}
@@ -622,6 +760,12 @@ pub fn decode_bytes(raw []u8, cfg IndexConfig) !Index {
 	}
 }
 
+// decode_bytes validates SFTS framing, checksum, and analyzer fingerprint parity against cfg
+// under the frozen legacy .u16_0 Unicode profile.
+pub fn decode_bytes(raw []u8, cfg IndexConfig) !Index {
+	return decode_bytes_with_profile(raw, cfg, .u16_0)
+}
+
 // save_to_store persists idx into st under key at durability, returning commit_ts.
 pub fn (idx &Index) save_to_store(ctx &bctx.Context, mut st storage.Store, key []u8, durability pages.DurabilityMode) !u64 {
 	if !idx.initialized || idx.state == unsafe { nil } {
@@ -634,12 +778,20 @@ pub fn (idx &Index) save_to_store(ctx &bctx.Context, mut st storage.Store, key [
 	return write_store_bytes(ctx, mut st, key, data, durability)
 }
 
-// load_from_store loads and validates an SFTS snapshot from st under key against cfg.
-pub fn load_from_store(ctx &bctx.Context, mut st storage.Store, key []u8, cfg IndexConfig) !Index {
+// load_from_store_with_profile loads and validates an SFTS v1/v2 snapshot from st under key
+// against (cfg, profile). Fails closed on .unset profile or profile/fingerprint mismatch.
+pub fn load_from_store_with_profile(ctx &bctx.Context, mut st storage.Store, key []u8, cfg IndexConfig, profile ctext.UnicodeProfile) !Index {
 	cfg.validate()!
+	validate_fulltext_profile(profile)!
 	raw := read_store_bytes(ctx, mut st, key)!
 	defer {
 		unsafe { raw.free() }
 	}
-	return decode_bytes(raw, cfg)
+	return decode_bytes_with_profile(raw, cfg, profile)
+}
+
+// load_from_store loads and validates an SFTS snapshot from st under key against cfg
+// under the frozen legacy .u16_0 Unicode profile.
+pub fn load_from_store(ctx &bctx.Context, mut st storage.Store, key []u8, cfg IndexConfig) !Index {
+	return load_from_store_with_profile(ctx, mut st, key, cfg, .u16_0)
 }

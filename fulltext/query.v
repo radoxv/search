@@ -204,22 +204,42 @@ fn contains_int(arr []int, val int) bool {
 	return false
 }
 
-fn positions_contain(positions []int, target int) bool {
-	mut lo := 0
-	mut hi := positions.len - 1
-	for lo <= hi {
-		mid := lo + (hi - lo) / 2
-		v := positions[mid]
-		if v == target {
-			return true
+// advance_gallop returns the smallest index i in [start, positions.len] such that
+// i == positions.len or positions[i] >= target using exponential search + binary search.
+fn advance_gallop(positions []int, start int, target int) int {
+	n := positions.len
+	if start >= n {
+		return n
+	}
+	if positions[start] >= target {
+		return start
+	}
+	mut step := 1
+	mut lo := start
+	mut hi := start + 1
+	for hi < n && positions[hi] < target {
+		lo = hi
+		if step > (n - hi) / 2 {
+			hi = n
+			break
 		}
-		if v < target {
-			lo = mid + 1
+		step <<= 1
+		hi += step
+	}
+	if hi > n {
+		hi = n
+	}
+	mut l := lo + 1
+	mut r := hi
+	for l < r {
+		mid := l + (r - l) / 2
+		if positions[mid] < target {
+			l = mid + 1
 		} else {
-			hi = mid - 1
+			r = mid
 		}
 	}
-	return false
+	return l
 }
 
 fn (d &FullTextData) find_term_index_bytes(term_bytes []u8) int {
@@ -372,31 +392,72 @@ fn (d &FullTextData) eval_term_node(ctx &bctx.Context, raw_bytes []u8) !EvalResu
 	return d.eval_term_tokens(ctx, unique_tids, true)
 }
 
-fn (d &FullTextData) doc_matches_phrase(did DocId, tids []int, deltas []int) bool {
-	if tids.len == 0 {
+fn (d &FullTextData) doc_matches_phrase(did DocId, tids []int, deltas []int, mut pos_lists [][]int, mut cursors []int) bool {
+	m := tids.len
+	if m == 0 {
 		return false
 	}
-	if tids.len == 1 {
+	if m == 1 {
 		return true
 	}
-	// Collect posting slice for each phrase token for did via O(log df) binary search.
-	mut pos_lists := [][]int{len: tids.len, cap: tids.len}
-	defer {
-		unsafe { pos_lists.free() }
-	}
-	for i in 0 .. tids.len {
+	// Collect posting slice for each phrase token for did via O(log df) binary search,
+	// selecting the shortest position list as the driver (r = argmin len).
+	mut rare_idx := 0
+	mut rare_len := max_int
+	for i in 0 .. m {
 		t := d.terms[tids[i]]
 		pi := find_posting(t.postings, did)
 		if pi < 0 || t.postings[pi].positions.len == 0 {
 			return false
 		}
-		pos_lists[i] = t.postings[pi].positions
+		pl := t.postings[pi].positions
+		pos_lists[i] = pl
+		cursors[i] = 0
+		if pl.len < rare_len {
+			rare_len = pl.len
+			rare_idx = i
+		}
 	}
-	p0 := pos_lists[0]
-	for start_pos in p0 {
+	p_rare := pos_lists[rare_idx]
+	dr := i64(deltas[rare_idx])
+	mut r_idx := 0
+	for r_idx < p_rare.len {
+		pr := i64(p_rare[r_idx])
+		// Base position (pr - dr) must be >= 1; skip directly to >= 1 + dr.
+		if pr - dr < 1 {
+			min_pr := i64(1) + dr
+			if min_pr > i64(max_int) {
+				return false
+			}
+			r_idx = advance_gallop(p_rare, r_idx + 1, int(min_pr))
+			continue
+		}
 		mut matched := true
-		for i := 1; i < tids.len; i++ {
-			if !positions_contain(pos_lists[i], start_pos + deltas[i]) {
+		for i in 0 .. m {
+			if i == rare_idx {
+				continue
+			}
+			// Signed relative delta (may be negative when i < rare_idx).
+			rel := i64(deltas[i]) - dr
+			target := pr + rel
+			if target < 1 || target > i64(max_int) {
+				matched = false
+				r_idx++
+				break
+			}
+			ci := advance_gallop(pos_lists[i], cursors[i], int(target))
+			cursors[i] = ci
+			if ci >= pos_lists[i].len {
+				return false
+			}
+			found := pos_lists[i][ci]
+			if found != int(target) {
+				// Leapfrog driver list directly to the earliest position compatible with found.
+				next_pr := i64(found) - rel
+				if next_pr > i64(max_int) {
+					return false
+				}
+				r_idx = advance_gallop(p_rare, r_idx + 1, int(next_pr))
 				matched = false
 				break
 			}
@@ -477,10 +538,18 @@ fn (d &FullTextData) eval_phrase_node(ctx &bctx.Context, raw_bytes []u8) !EvalRe
 	mut doc_ids := []DocId{cap: cand_cnt}
 	mut scores := []f64{cap: cand_cnt}
 	mut mterms := []int{cap: cand_cnt}
+	mut pos_lists := [][]int{len: tids.len, cap: tids.len}
+	mut cursors := []int{len: tids.len, cap: tids.len}
 	unsafe {
 		doc_ids.flags.set(.noslices)
 		scores.flags.set(.noslices)
 		mterms.flags.set(.noslices)
+	}
+	defer {
+		unsafe {
+			pos_lists.free()
+			cursors.free()
+		}
 	}
 	for idx, did in cand_ids {
 		if (idx & 63) == 0 {
@@ -495,7 +564,7 @@ fn (d &FullTextData) eval_phrase_node(ctx &bctx.Context, raw_bytes []u8) !EvalRe
 				return err
 			}
 		}
-		if d.doc_matches_phrase(did, tids, deltas) {
+		if d.doc_matches_phrase(did, tids, deltas, mut pos_lists, mut cursors) {
 			bitmap_add_u32(mut out_bm, u32(did)) or {
 				bitmap_destroy_mut(mut out_bm)
 				unsafe {
