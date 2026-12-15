@@ -16,14 +16,14 @@ VMOD_NAME = re.compile(r"^\s*name:\s*'([^']+)'", re.M)
 
 # Strict per-module allowed runtime imports (Phase 06 Vertical DAG):
 # - Allowed external runtime dependencies ONLY:
-#   radoxv/codec (v0.1.1), radoxv/kernels (v0.2.1), radoxv/storage (v0.1.2)
-#   (+ transitive lower layers: radoxv/base (v0.2.3), radoxv/memory (v0.1.1),
-#      radoxv/collections (v0.1.1), radoxv/tasks (v0.1.1))
+#   radoxv/codec (v0.2.0), radoxv/kernels (v0.3.0), radoxv/storage (v0.1.5)
+#   (+ transitive lower layers: radoxv/base (v0.2.4), radoxv/memory (v0.2.0),
+#      radoxv/collections (v0.2.0), radoxv/tasks (v0.2.0))
 # - Zero imports of dev/peer/upper modules: drift_v, flow, query, check, bench,
 #   wire, security, syncdata, state, ai, tensor, compute, observe, inspect,
 #   embedded, geometry, linalg, observations, quantum, robotics, science,
 #   simulation, iot, app, energy, vlib/log
-# - Bare submodule imports (analyzer, fulltext, vector, quantize) rejected
+# - Bare submodule imports (analyzer, fulltext, vector, quantize, fuzzy) rejected
 ALLOWED_RUNTIME_IMPORTS = {
     'search.analyzer': {
         'base.errors',
@@ -100,11 +100,23 @@ ALLOWED_RUNTIME_IMPORTS = {
         'sync',
         'sync.stdatomic',
     },
+    'search.fuzzy': {
+        'search.analyzer',
+        'base.errors',
+        'base.context',
+        'base.resources',
+        'codec.text',
+        'collections.hash',
+        'kernels.edit',
+        'sync',
+        'sync.stdatomic',
+    },
     'search': {
         'search.analyzer',
         'search.fulltext',
         'search.vector',
         'search.quantize',
+        'search.fuzzy',
         'base.errors',
         'base.context',
         'base.resources',
@@ -130,6 +142,7 @@ ALLOWED_ENTRYPOINT_IMPORTS = {
     'search.fulltext',
     'search.vector',
     'search.quantize',
+    'search.fuzzy',
     'base.errors',
     'base.context',
     'base.resources',
@@ -141,6 +154,7 @@ ALLOWED_ENTRYPOINT_IMPORTS = {
     'collections.text',
     'collections.tree',
     'kernels',
+    'kernels.edit',
     'kernels.numeric',
     'kernels.random',
     'memory',
@@ -180,7 +194,7 @@ FORBIDDEN_PREFIXES = (
     'energy',
 )
 
-BARE_SUBMODULES = {'analyzer', 'fulltext', 'vector', 'quantize'}
+BARE_SUBMODULES = {'analyzer', 'fulltext', 'vector', 'quantize', 'fuzzy'}
 
 
 def root_module_name(root: Path) -> str:

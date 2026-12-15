@@ -138,7 +138,7 @@ fn expect_err_code(err IError, expected int) {
 }
 
 fn test_version_constant() {
-	assert version == '0.1.0'
+	assert version == '0.2.0'
 }
 
 fn test_evaluate_at_k_exact_and_errors() ! {

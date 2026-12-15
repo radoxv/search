@@ -1,4 +1,5 @@
-// Module analyzer provides deterministic, versioned Unicode 16.0.0 text analysis:
+// Module analyzer provides deterministic, versioned Unicode text analysis
+// (frozen Unicode 16.0.0 default and explicit Unicode 18.0.0 profile via codec.text):
 // strict UTF-8 validation, explicit UAX #15 normalization (delegated to codec.text),
 // explicit tokenization and case folding (including locale-guarded Turkic folding),
 // bounded caller-supplied stopwords, canonical semantic fingerprinting, and contiguous
@@ -12,8 +13,11 @@ import codec.text
 import collections.hash
 import collections.text as ctext
 
-// Binary format version for canonical analyzer metadata.
+// Binary format version for canonical legacy (.u16_0) analyzer metadata.
 pub const analyzer_format_version = u16(1)
+
+// Binary format version for profile-bound analyzer metadata (non-legacy UnicodeProfile).
+pub const analyzer_profile_format_version = u16(2)
 
 // Local stable error codes for module search.analyzer (110100..110199).
 pub const err_invalid_config = 110101
@@ -215,7 +219,14 @@ fn decode_utf8_cp(buf []u8, pos int) (u32, int) {
 	return u32(b0), 1
 }
 
-fn check_combining_run(buf []u8, max_combining_run int) ! {
+fn validate_unicode_profile(profile text.UnicodeProfile) ! {
+	profile.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'unicode profile must not be unset')
+	}
+}
+
+fn check_combining_run_u16_legacy(buf []u8, max_combining_run int) ! {
 	mut run := 0
 	mut pos := 0
 	for pos < buf.len {
@@ -230,6 +241,38 @@ fn check_combining_run(buf []u8, max_combining_run int) ! {
 		}
 		pos += clen
 	}
+}
+
+fn is_ucd_combining_mark_checked(profile text.UnicodeProfile, cp u32) !bool {
+	return profile.is_combining_mark(cp) or { return map_text_error(err) }
+}
+
+fn check_combining_run_ucd(buf []u8, profile text.UnicodeProfile, max_combining_run int) ! {
+	mut run := 0
+	mut pos := 0
+	for pos < buf.len {
+		cp, clen := decode_utf8_cp(buf, pos)
+		is_cm := is_ucd_combining_mark_checked(profile, cp)!
+		if is_cm {
+			run++
+			if run > max_combining_run {
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'combining character run exceeds max_combining_run')
+			}
+		} else {
+			run = 0
+		}
+		pos += clen
+	}
+}
+
+fn check_combining_run_for(buf []u8, profile text.UnicodeProfile, max_combining_run int) ! {
+	// Freeze historical .u16_0 combining-mark classification bit-for-bit; apply full
+	// UCD General_Category {Mn, Mc, Me} classification on newer profiles (.u18_0).
+	if profile == .u16_0 {
+		check_combining_run_u16_legacy(buf, max_combining_run)!
+		return
+	}
+	check_combining_run_ucd(buf, profile, max_combining_run)!
 }
 
 // case_fold_into folds src into dst[0..max_out] according to mode.
@@ -356,7 +399,7 @@ fn compare_span_bytes(arena []u8, a StopwordSpan, b StopwordSpan) int {
 	return 0
 }
 
-fn compile_canonical_stopwords(c AnalyzerConfig) !([]u8, []StopwordSpan) {
+fn compile_canonical_stopwords_for(c AnalyzerConfig, profile text.UnicodeProfile) !([]u8, []StopwordSpan) {
 	if c.stopwords.len == 0 {
 		return []u8{}, []StopwordSpan{}
 	}
@@ -387,10 +430,11 @@ fn compile_canonical_stopwords(c AnalyzerConfig) !([]u8, []StopwordSpan) {
 		tv := text.view_bytes(raw) or { return map_text_error(err) }
 		mut owned_norm := text.OwnedText{}
 		if c.normalize != .none_norm {
-			owned_norm = text.normalize(tv, to_text_norm(c.normalize), text.TextLimits{
-				max_output_bytes:  c.max_output_bytes
-				max_combining_run: c.max_combining_run
-			}) or { return map_text_error(err) }
+			owned_norm = text.normalize_with_profile(tv, to_text_norm(c.normalize), profile,
+				text.TextLimits{
+					max_output_bytes:  c.max_output_bytes
+					max_combining_run: c.max_combining_run
+				}) or { return map_text_error(err) }
 		}
 		src_bytes := if c.normalize != .none_norm { owned_norm.as_bytes() } else { raw }
 		max_folded_u64 := u64(src_bytes.len) * u64(2) + u64(1)
@@ -446,11 +490,15 @@ fn compile_canonical_stopwords(c AnalyzerConfig) !([]u8, []StopwordSpan) {
 	return arena, spans
 }
 
-// fingerprint returns the canonical, order-independent, seed-independent semantic u64
-// identity of this AnalyzerConfig.
-pub fn (c AnalyzerConfig) fingerprint() !u64 {
+// fingerprint_for returns the canonical, order-independent, seed-independent semantic u64
+// identity of this AnalyzerConfig bound to profile.
+// Under .u16_0 it preserves the legacy v0.1.0 digest bit-for-bit; under newer profiles
+// (.u18_0) it binds profile and its canonical codec.text UCD table_hash().
+// Fails closed on .unset profile with err_invalid_config.
+pub fn (c AnalyzerConfig) fingerprint_for(profile text.UnicodeProfile) !u64 {
 	c.validate()!
-	mut arena, mut spans := compile_canonical_stopwords(c)!
+	validate_unicode_profile(profile)!
+	mut arena, mut spans := compile_canonical_stopwords_for(c, profile)!
 	defer {
 		unsafe {
 			arena.free()
@@ -461,7 +509,7 @@ pub fn (c AnalyzerConfig) fingerprint() !u64 {
 	for sp in spans {
 		total_sw_bytes += sp.len
 	}
-	cap_bytes := 128 + spans.len * 10 + total_sw_bytes
+	cap_bytes := 192 + spans.len * 10 + total_sw_bytes
 	limits := codec.Limits{
 		max_frame_bytes:   u64(cap_bytes)
 		max_nesting_depth: 1
@@ -472,7 +520,16 @@ pub fn (c AnalyzerConfig) fingerprint() !u64 {
 	defer {
 		ow.destroy()
 	}
-	ow.write_u16(analyzer_format_version)!
+	if profile == .u16_0 {
+		ow.write_u16(analyzer_format_version)!
+	} else {
+		tbl_hash := profile.table_hash() or { return map_text_error(err) }
+		ow.write_u16(analyzer_profile_format_version)!
+		ow.write_u8(u8(profile))!
+		for i in 0 .. 32 {
+			ow.write_u8(tbl_hash[i])!
+		}
+	}
 	ow.write_u8(u8(c.version))!
 	ow.write_u8(u8(c.tokenizer))!
 	ow.write_u8(u8(c.normalize))!
@@ -500,11 +557,25 @@ pub fn (c AnalyzerConfig) fingerprint() !u64 {
 		sw_bytes := if sp.len == 0 { []u8{} } else { arena[sp.off..sp.off + sp.len] }
 		ow.write_length_prefixed(sw_bytes)!
 	}
-	hb := hash.new_hash_builder(hash.HashSeed{
-		k0: 0x534541524348415a
-		k1: 0x56315f46505f3031
-	})
+	seed := if profile == .u16_0 {
+		hash.HashSeed{
+			k0: 0x534541524348415a
+			k1: 0x56315f46505f3031
+		}
+	} else {
+		hash.HashSeed{
+			k0: 0x534541524348415a
+			k1: 0x56325f46505f3032
+		}
+	}
+	hb := hash.new_hash_builder(seed)
 	return hb.hash_bytes(ow.bytes_view())
+}
+
+// fingerprint returns the canonical, order-independent, seed-independent semantic u64
+// identity of this AnalyzerConfig under the frozen legacy .u16_0 Unicode profile.
+pub fn (c AnalyzerConfig) fingerprint() !u64 {
+	return c.fingerprint_for(.u16_0)
 }
 
 // TokenMeta describes byte spans and sequential position of one emitted token.
@@ -610,6 +681,7 @@ pub fn (mut ts TokenStream) destroy() {
 pub struct Analyzer {
 mut:
 	ver                AnalyzerVersion
+	profile            text.UnicodeProfile
 	tokenizer          TokenizerMode
 	normalize          NormalizeMode
 	case_fold          CaseFoldMode
@@ -626,10 +698,11 @@ mut:
 	initialized        bool
 }
 
-// new_analyzer validates cfg, compiles stopwords into owned storage, and returns an Analyzer.
-pub fn new_analyzer(cfg AnalyzerConfig) !Analyzer {
-	fp := cfg.fingerprint()!
-	mut arena, mut spans := compile_canonical_stopwords(cfg)!
+// new_analyzer_with_profile validates cfg and profile, compiles stopwords under profile
+// into owned storage, and returns an Analyzer. Fails closed on .unset profile.
+pub fn new_analyzer_with_profile(cfg AnalyzerConfig, profile text.UnicodeProfile) !Analyzer {
+	fp := cfg.fingerprint_for(profile)!
+	mut arena, mut spans := compile_canonical_stopwords_for(cfg, profile)!
 	defer {
 		unsafe {
 			arena.free()
@@ -667,6 +740,7 @@ pub fn new_analyzer(cfg AnalyzerConfig) !Analyzer {
 	ok = true
 	return Analyzer{
 		ver:                cfg.version
+		profile:            profile
 		tokenizer:          cfg.tokenizer
 		normalize:          cfg.normalize
 		case_fold:          cfg.case_fold
@@ -684,6 +758,11 @@ pub fn new_analyzer(cfg AnalyzerConfig) !Analyzer {
 	}
 }
 
+// new_analyzer validates cfg and constructs an Analyzer under the frozen legacy .u16_0 profile.
+pub fn new_analyzer(cfg AnalyzerConfig) !Analyzer {
+	return new_analyzer_with_profile(cfg, .u16_0)
+}
+
 // is_valid reports whether a is initialized and not destroyed.
 pub fn (a &Analyzer) is_valid() bool {
 	return a.initialized
@@ -695,6 +774,31 @@ pub fn (a &Analyzer) version() AnalyzerVersion {
 		return .unset
 	}
 	return a.ver
+}
+
+// unicode_profile returns the pinned UnicodeProfile (.unset if uninitialized).
+pub fn (a &Analyzer) unicode_profile() text.UnicodeProfile {
+	if !a.initialized {
+		return .unset
+	}
+	return a.profile
+}
+
+// unicode_table_hash returns the canonical 32-byte SHA-256 UCD table digest for a's profile.
+pub fn (a &Analyzer) unicode_table_hash() ![32]u8 {
+	if !a.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'analyzer is uninitialized')
+	}
+	return a.profile.table_hash() or { return map_text_error(err) }
+}
+
+// unicode_table_hash_hex returns the 64-character lowercase hex SHA-256 UCD table digest
+// as a static literal (0 heap allocations).
+pub fn (a &Analyzer) unicode_table_hash_hex() !string {
+	if !a.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'analyzer is uninitialized')
+	}
+	return a.profile.table_hash_hex() or { return map_text_error(err) }
 }
 
 // fingerprint returns the canonical semantic u64 identity (0 if uninitialized).
@@ -812,15 +916,16 @@ pub fn (a &Analyzer) analyze_bytes(input []u8) !TokenStream {
 	tv := text.view_bytes(input) or { return map_text_error(err) }
 	mut owned_norm := text.OwnedText{}
 	if a.normalize != .none_norm {
-		owned_norm = text.normalize(tv, to_text_norm(a.normalize), text.TextLimits{
-			max_output_bytes:  a.max_output_bytes
-			max_combining_run: a.max_combining_run
-		}) or { return map_text_error(err) }
+		owned_norm = text.normalize_with_profile(tv, to_text_norm(a.normalize), a.profile,
+			text.TextLimits{
+				max_output_bytes:  a.max_output_bytes
+				max_combining_run: a.max_combining_run
+			}) or { return map_text_error(err) }
 	} else {
 		if u64(input.len) > a.max_output_bytes {
 			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'input exceeds max_output_bytes')
 		}
-		check_combining_run(input, a.max_combining_run)!
+		check_combining_run_for(input, a.profile, a.max_combining_run)!
 	}
 	defer {
 		owned_norm.destroy()
@@ -995,6 +1100,7 @@ pub fn (mut a Analyzer) destroy() {
 	a.fp = 0
 	a.sw_count = 0
 	a.ver = .unset
+	a.profile = .unset
 	a.tokenizer = .unset
 	a.normalize = .unset
 	a.case_fold = .unset

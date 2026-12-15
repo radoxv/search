@@ -41,7 +41,7 @@ contracts, explicit policies, and evolution.
    or distances break ties strictly according to the declared `TieBreakPolicy`.
 6. **Honest guarantees.** `FlatIndex` is exact; `HnswIndex` and
    `QuantizedIndex` are approximate and evaluated by measured `recall@k`.
-   `Analyzer` uses pinned Unicode 16.0.0 normalization (`codec.text`) without
+   `Analyzer` supports pinned Unicode 16.0.0 (frozen legacy) and 18.0.0 normalization (`codec.text`) without
    claiming full CLDR/ICU dictionary segmentation.
 7. **Minimal acyclic dependencies.** Depend solely on `radoxv/codec`,
    `radoxv/kernels`, `radoxv/storage` (plus transitive `radoxv/base`,

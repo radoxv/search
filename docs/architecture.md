@@ -25,8 +25,9 @@ standard `vlib` top-level namespace (`build-submodule-vlib-conflict`).
 
 ```text
 search.v                        # Layer 2: root module `search` (version, evaluate_at_k, fuse, HybridIndex)
-analyzer/                       # Layer 0: `search.analyzer` (versioned Unicode Analyzer, fingerprint, TokenStream)
-fulltext/                       # Layer 1: `search.fulltext` (V6 `search`: Index, Query, Ranker, Snapshot, SFTS codec)
+analyzer/                       # Layer 0: `search.analyzer` (versioned Unicode Analyzer, fingerprint_for, TokenStream)
+fulltext/                       # Layer 1: `search.fulltext` (V6 `search`: Index, Query, Ranker, Snapshot, SFTS v1/v2, ShadowBuilder)
+fuzzy/                          # Layer 1: `search.fuzzy` (exact top-k dynamic-threshold scan over bytes/codepoints/graphemes)
 vector/                         # Layer 0: `search.vector` (V6 `vectorsearch`: Metric, FlatIndex, HnswIndex, recall@k)
 quantize/                       # Layer 1: `search.quantize` (V6 `vectorsearch`: PQ QuantizedIndex, k-means++, ADC)
 docs/
@@ -34,16 +35,16 @@ docs/
   api-design.md                 # Design Standard 0.2 rules and API review checklist
   ownership-lifetime.md         # GC default & -gc none ownership, concurrency, budgets, error atomicity
   laws.md                       # Mathematical laws and independent oracles per module
-  contract.md                   # DRIFT 0.3 assurance boundary and 54-case scenario registry
+  contract.md                   # DRIFT 0.3 assurance boundary and 69-case scenario registry
   testing.md                    # Verification gates (unit, laws, recall@k, LSan, TSan, vlint, DRIFT)
   governance.md                 # Owner-controlled DRIFT governance activation
   evidence.md                   # Evidence capture and reproducibility
   release.md                    # Release and packaging checklist
-  modules/                      # Per-module public API & invariant specs (5 files)
+  modules/                      # Per-module public API & invariant specs (6 files)
 .drift/
   config.toml                   # Area configuration (owner approval required)
   profiles/search-api@1.toml    # Typed domain profile
-  contracts/search-*.toml       # 5 behavioural contracts (54 cases total, <= 12 per contract)
+  contracts/search-*.toml       # 6 behavioural contracts (69 cases total)
 vlint.toml                      # Fail-closed schema v2 policy (gc_none = true, v_version = "0.5.3")
 examples/basic/                 # Compilable runnable tour across all 5 modules
 tools/                          # Dev-only scripts, tools/v-commit, and tools/drift/ (bridge, tests, runners)
@@ -109,7 +110,8 @@ safety:
 | `search.fulltext` | `110200..110299` | [docs/modules/fulltext.md](modules/fulltext.md) |
 | `search.vector` | `110300..110399` | [docs/modules/vector.md](modules/vector.md) |
 | `search.quantize` | `110400..110499` | [docs/modules/quantize.md](modules/quantize.md) |
-| Reserved | `110500..111999` | Future `search.*` extensions |
+| `search.fuzzy` | `110500..110599` | [docs/modules/fuzzy.md](modules/fuzzy.md) |
+| Reserved | `110600..111999` | Future `search.*` extensions |
 
 ## 4. Key Architectural Decisions
 
@@ -122,8 +124,8 @@ analyzer specification (independent of runtime `stopword_seed`). Serialized
 `err_analyzer_mismatch` (`110211`) if reopened with an incompatible analyzer.
 
 ### B. Progressive Dogfooding (Zero Duplication of Lower Layers)
-1. **Unicode 16.0.0 (`codec.text`):** normalization (`.nfc`, `.nfd`, `.nfkc`,
-   `.nfkd`), strict UTF-8 validation, and BCP 47 locale checking for Turkic
+1. **Unicode 16.0.0 / 18.0.0 (`codec.text`):** normalization (`.nfc`, `.nfd`, `.nfkc`,
+   `.nfkd`), profile table hashes (`table_hash()`), grapheme segmentation, strict UTF-8 validation, and BCP 47 locale checking for Turkic
    folding delegate directly to `codec.text`.
 2. **Roaring Bitmaps & Priority Queues (`collections.bitset`, `collections.tree`):**
    posting doc-ID sets, live-document sets, tag/facet sets, tombstone sets, and
@@ -161,10 +163,10 @@ vectors only and reclaims tombstoned physical slots and memory leases.
 - Pure-V embedded library with zero external C search engines (`libsqlite3`,
   `faiss`, `icu`). Optional external FFI adapters belong in separate provider
   packages per Design Standard 0.2 Section 08.
-- `search.analyzer` implements pinned Unicode 16.0.0 normalization and explicit
-  ASCII/Turkic case folding; dictionary-based CJK/Thai word segmentation and
-  language-specific stemming/lemmatization are explicitly out of scope for
-  `0.1.0`.
+- `search.analyzer` implements pinned Unicode 16.0.0 (frozen legacy) and
+  Unicode 18.0.0 normalization plus explicit ASCII/Turkic case folding;
+  dictionary-based CJK/Thai word segmentation and language-specific
+  stemming/lemmatization remain out of scope.
 - `HnswIndex` and `QuantizedIndex` are approximate nearest-neighbor structures:
   their quality is characterized by measured `recall@k` against the exact
   `FlatIndex` oracle under seeded workloads, never promised as exact `1.0`.

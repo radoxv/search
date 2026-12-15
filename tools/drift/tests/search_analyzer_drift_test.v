@@ -349,6 +349,91 @@ fn run_analyzer_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				errors.destroy_error(err)
 			}
 		}
+		'unicode_profile_u18_delta' {
+			lim := int(ctx.when_int(case_id, 'int_limit')!)
+			nfkc_cfg := analyzer.AnalyzerConfig{
+				...drift_az_cfg()
+				normalize: .nfkc
+			}
+			mut az16 := analyzer.new_analyzer_with_profile(nfkc_cfg, .u16_0)!
+			mut az18 := analyzer.new_analyzer_with_profile(nfkc_cfg, .u18_0)!
+			defer {
+				az16.destroy()
+				az18.destroy()
+			}
+			u18_sample := 'ga\xea\x9f\xb1'
+			mut ts16 := az16.analyze(u18_sample)!
+			mut ts18 := az18.analyze(u18_sample)!
+			defer {
+				ts16.destroy()
+				ts18.destroy()
+			}
+			bool_out = ts16.len() == 1 && ts18.len() == 1 && ts16.term_str(0)! != 'gas'
+				&& ts18.term_str(0)! == 'gas'
+			items_out = []json2.Any{cap: ts18.len()}
+			for i in 0 .. ts18.len() {
+				s := ts18.term_str(i)!
+				items_out << json2.Any(s.clone())
+			}
+
+			if mut bad := analyzer.new_analyzer_with_profile(nfkc_cfg, .unset) {
+				bad.destroy()
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+
+			none_cfg := analyzer.AnalyzerConfig{
+				...drift_az_cfg()
+				normalize:         .none_norm
+				max_combining_run: lim
+			}
+			mut az16_none := analyzer.new_analyzer_with_profile(none_cfg, .u16_0)!
+			mut az18_none := analyzer.new_analyzer_with_profile(none_cfg, .u18_0)!
+			defer {
+				az16_none.destroy()
+				az18_none.destroy()
+			}
+			u05c8_run := 'x\xd7\x88\xd7\x88\xd7\x88'
+			mut ts16_cm := az16_none.analyze(u05c8_run)!
+			bool_sec = ts16_cm.len() == 1
+			ts16_cm.destroy()
+			if mut ts18_cm := az18_none.analyze(u05c8_run) {
+				ts18_cm.destroy()
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'fingerprint_for_profile' {
+			samples := json_string_items(ctx.when_any(case_id, 'samples')!)!
+			defer {
+				unsafe { (&array(&samples)).free() }
+			}
+			cfg := analyzer.AnalyzerConfig{
+				...drift_az_cfg()
+				stopwords: samples
+			}
+			fp_legacy := cfg.fingerprint()!
+			fp_u16 := cfg.fingerprint_for(.u16_0)!
+			fp_u18 := cfg.fingerprint_for(.u18_0)!
+			bool_out = fp_legacy == fp_u16 && fp_u18 != fp_u16
+			mut az16 := analyzer.new_analyzer_with_profile(cfg, .u16_0)!
+			mut az18 := analyzer.new_analyzer_with_profile(cfg, .u18_0)!
+			defer {
+				az16.destroy()
+				az18.destroy()
+			}
+			bool_sec = az16.unicode_profile() == .u16_0 && az18.unicode_profile() == .u18_0
+				&& az16.unicode_table_hash_hex()! != az18.unicode_table_hash_hex()!
+			if _ := cfg.fingerprint_for(.unset) {
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -398,6 +483,8 @@ fn test_search_analyzer_contract() ! {
 		'analyzer-unset-policy-rejected',
 		'analyzer-zero-value-rejected',
 		'analyzer-combining-run-limit-enforced',
+		'analyzer-unicode-profile-u18-nfkc-and-combining-freeze',
+		'analyzer-fingerprint-for-profile-and-table-hash',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'search-analyzer'

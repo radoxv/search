@@ -141,6 +141,46 @@ then.int_output = 110201
 then.int_secondary = 110204
 then.int_tertiary = 110212
 
+[cases.fulltext-unicode-profile-sfts-compat-and-mismatch]
+at = ["unit"]
+writes = []
+when.operation = "unicode_profile_sfts_and_guard"
+then.ok = false
+then.error_code = "110211"
+then.category = "conflict"
+then.bool_output = true
+then.bool_secondary = true
+then.int_output = 110211
+then.int_secondary = 110211
+then.items = ["1"]
+
+[cases.fulltext-shadow-migration-plan-and-cutover]
+at = ["unit"]
+writes = []
+when.operation = "shadow_migration_cutover"
+when.int_limit = 4
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.int_output = 110208
+then.int_secondary = 110217
+then.int_tertiary = 3
+then.items = ["1"]
+
+[cases.fulltext-phrase-skip-intersection-parity]
+at = ["unit"]
+writes = []
+when.operation = "phrase_skip_intersection"
+when.text_arg = "alpha omega"
+when.text_extra = "alpha omega alpha"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+then.bool_output = true
+then.items = ["3", "1"]
+
 [approval]
 behavior_ref = "dr2b:20d5040f57df"
 assurance_ref = "dr2a:786893853a16"

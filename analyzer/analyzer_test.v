@@ -1,7 +1,9 @@
 module analyzer
 
 import base.errors
+import codec.text
 import collections.hash
+import sync.stdatomic
 
 fn base_cfg() AnalyzerConfig {
 	return AnalyzerConfig{
@@ -613,4 +615,188 @@ fn test_analyze_into_empty_input_and_undersized_meta() ! {
 		assert b == u8(0xcc)
 	}
 	assert tiny_meta[0].position == 99
+}
+
+fn test_unicode_profile_u16_freeze_and_u18_delta() ! {
+	// 1. Frozen legacy v0.1.0 fingerprint parity bit-for-bit.
+	mut sw := ['the']
+	defer {
+		unsafe { (&array(&sw)).free() }
+	}
+	legacy_cfg := AnalyzerConfig{
+		version:            .v1
+		tokenizer:          .unicode_word
+		normalize:          .nfc
+		case_fold:          .ascii_lower
+		min_token_bytes:    1
+		max_token_bytes:    64
+		max_tokens_per_doc: 64
+		max_input_bytes:    4096
+		max_output_bytes:   8192
+		max_combining_run:  16
+		max_stopwords:      8
+		stopwords:          sw
+		stopword_seed:      hash.HashSeed{
+			k0: 1
+			k1: 2
+		}
+	}
+	fp_legacy := legacy_cfg.fingerprint()!
+	fp_u16 := legacy_cfg.fingerprint_for(.u16_0)!
+	fp_u18 := legacy_cfg.fingerprint_for(.u18_0)!
+	assert fp_legacy == u64(0xc48a0b3627f08f92)
+	assert fp_u16 == fp_legacy
+	assert fp_u18 != fp_u16
+
+	// 2. .unset profile fails closed on fingerprint_for and new_analyzer_with_profile.
+	if _ := legacy_cfg.fingerprint_for(.unset) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		assert errors.category_of(err) == .invalid_input
+		errors.destroy_error(err)
+	}
+	if mut bad := new_analyzer_with_profile(legacy_cfg, .unset) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// 3. Official Unicode 18.0.0 NFKC delta: U+A7F1 (MODIFIER LETTER CAPITAL S)
+	// decomposes to 'S' -> 's' under .u18_0, while staying U+A7F1 under frozen .u16_0.
+	nfkc_cfg := AnalyzerConfig{
+		...base_cfg()
+		normalize: .nfkc
+	}
+	mut az16 := new_analyzer_with_profile(nfkc_cfg, .u16_0)!
+	mut az18 := new_analyzer_with_profile(nfkc_cfg, .u18_0)!
+	defer {
+		az16.destroy()
+		az18.destroy()
+	}
+	assert az16.unicode_profile() == .u16_0
+	assert az18.unicode_profile() == .u18_0
+	h16 := az16.unicode_table_hash()!
+	h18 := az18.unicode_table_hash()!
+	mut h_diff := false
+	for i in 0 .. 32 {
+		if h16[i] != h18[i] {
+			h_diff = true
+			break
+		}
+	}
+	assert h_diff
+	assert az16.unicode_table_hash_hex()! != az18.unicode_table_hash_hex()!
+
+	// "ga" + U+A7F1 (UTF-8: EA 9F B1)
+	u18_input := [u8(`g`), `a`, 0xea, 0x9f, 0xb1]
+	defer {
+		unsafe { u18_input.free() }
+	}
+	mut ts16 := az16.analyze_bytes(u18_input)!
+	mut ts18 := az18.analyze_bytes(u18_input)!
+	defer {
+		ts16.destroy()
+		ts18.destroy()
+	}
+	assert ts16.len() == 1
+	assert ts18.len() == 1
+	assert ts16.term_str(0)! != 'gas'
+	assert ts18.term_str(0)! == 'gas'
+
+	// 4. Historical .u16_0 combining-mark classifier freeze vs full UCD 18.0.0 classifier:
+	// U+05C8 (UTF-8: D7 88) is a Unicode 18.0.0 combining mark (CCC=10) NOT in legacy u16_0 list.
+	none_cfg := AnalyzerConfig{
+		...base_cfg()
+		normalize:         .none_norm
+		max_combining_run: 2
+	}
+	mut az16_none := new_analyzer_with_profile(none_cfg, .u16_0)!
+	mut az18_none := new_analyzer_with_profile(none_cfg, .u18_0)!
+	defer {
+		az16_none.destroy()
+		az18_none.destroy()
+	}
+	u05c8_run := [u8(`x`), 0xd7, 0x88, 0xd7, 0x88, 0xd7, 0x88]
+	defer {
+		unsafe { u05c8_run.free() }
+	}
+	mut ts16_cm := az16_none.analyze_bytes(u05c8_run)!
+	defer {
+		ts16_cm.destroy()
+	}
+	assert ts16_cm.len() == 1
+	if mut ts18_cm := az18_none.analyze_bytes(u05c8_run) {
+		ts18_cm.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	// Zero-value Analyzer profile/hash accessors fail closed.
+	zero_az := Analyzer{}
+	assert zero_az.unicode_profile() == .unset
+	if _ := zero_az.unicode_table_hash() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+}
+
+fn az_profile_worker(prof text.UnicodeProfile, expect_gas bool, err_cnt &i64) {
+	cfg := AnalyzerConfig{
+		...base_cfg()
+		normalize: .nfkc
+	}
+	mut az := new_analyzer_with_profile(cfg, prof) or {
+		_ = stdatomic.add_i64(err_cnt, 1)
+		errors.destroy_error(err)
+		return
+	}
+	defer {
+		az.destroy()
+	}
+	sample := [u8(`g`), `a`, 0xea, 0x9f, 0xb1]
+	defer {
+		unsafe { sample.free() }
+	}
+	for _ in 0 .. 40 {
+		mut ts := az.analyze_bytes(sample) or {
+			_ = stdatomic.add_i64(err_cnt, 1)
+			errors.destroy_error(err)
+			return
+		}
+		tok := ts.term_str(0) or {
+			ts.destroy()
+			_ = stdatomic.add_i64(err_cnt, 1)
+			errors.destroy_error(err)
+			return
+		}
+		is_gas := tok == 'gas'
+		if is_gas != expect_gas {
+			_ = stdatomic.add_i64(err_cnt, 1)
+		}
+		ts.destroy()
+	}
+}
+
+fn run_az_profile_tsan_workers(err_cnt &i64) {
+	t1 := spawn az_profile_worker(.u16_0, false, err_cnt)
+	t2 := spawn az_profile_worker(.u18_0, true, err_cnt)
+	t3 := spawn az_profile_worker(.u16_0, false, err_cnt)
+	t4 := spawn az_profile_worker(.u18_0, true, err_cnt)
+	t1.wait()
+	t2.wait()
+	t3.wait()
+	t4.wait()
+}
+
+fn test_concurrent_unicode_profile_analyzers_tsan() {
+	mut err_cnt := i64(0)
+	run_az_profile_tsan_workers(&err_cnt)
+	assert stdatomic.load_i64(&err_cnt) == 0
 }

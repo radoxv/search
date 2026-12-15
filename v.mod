@@ -1,7 +1,7 @@
 Module {
 	name: 'search'
-	description: 'Explicit-policy full-text and vector retrieval library for V: versioned Unicode 16.0.0 text analyzer, inverted index with Roaring bitmap postings, boolean/phrase queries, and BM25 ranking; exact and HNSW nearest-neighbor vector search with explicit metrics, zero-norm handling, bitmap filters, and tombstone compaction; Product Quantization (PQ/ADC); and hybrid RRF/weighted fusion with storage-backed snapshots'
-	version: '0.1.0'
+	description: 'Explicit-policy full-text, fuzzy, and vector retrieval library for V: versioned Unicode 16.0.0/18.0.0 text analyzer, inverted index with Roaring bitmap postings, boolean/phrase queries with galloping positional skips, BM25 ranking, and shadow-index migration contract; exact top-k fuzzy scanning over bytes/codepoints/graphemes; exact and HNSW nearest-neighbor vector search; Product Quantization (PQ/ADC); and hybrid RRF/weighted fusion with storage-backed snapshots'
+	version: '0.2.0'
 	license: 'MIT'
 	author: 'Lukasz Radkiewicz'
 	repo_url: 'https://github.com/radoxv/search'

@@ -1,0 +1,135 @@
+drift = "0.3"
+id = "search-fuzzy"
+intent = "Verify exact top-k fuzzy term scanning with fixed explicit UnitKind across bytes, codepoints, and extended graphemes, dynamic threshold tightening preserving deterministic tie-breaking, long-pattern banded DP fallback, atomic duplicate/upsert/remove mutations, memory and term limits, UTF-8 and single-token validation, and unset/zero-value/closed/canceled fail-closed guarantees in search.fuzzy."
+
+[use]
+profile = "search-api@1"
+
+[scope]
+surface = "search.fuzzy"
+writes = []
+reads = ["search.analyzer.spec"]
+indirect = "none"
+out = ["search.fuzzy.index"]
+
+[bind]
+code = ["fuzzy/*.v"]
+
+[cases.fuzzy-bytes-exact-and-dynamic-topk-oracle]
+at = ["unit"]
+writes = []
+when.operation = "fuzzy_bytes_dynamic_topk"
+when.text_arg = "temperatur"
+when.int_limit = 2
+when.int_arg = 2
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+then.bool_output = true
+then.items = ["1", "2"]
+
+[cases.fuzzy-codepoints-utf8-multibyte-exact]
+at = ["unit"]
+writes = []
+when.operation = "fuzzy_codepoints_multibyte"
+when.text_arg = "cafe"
+when.text_extra = "Café"
+when.int_limit = 1
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 0
+then.bool_output = true
+then.items = ["1"]
+
+[cases.fuzzy-graphemes-zwj-and-combining-exact]
+at = ["unit"]
+writes = []
+when.operation = "fuzzy_graphemes_zwj_combining"
+when.text_arg = "cafe"
+when.text_extra = "axb"
+when.int_limit = 1
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 1
+then.bool_output = true
+then.items = ["10", "20"]
+
+[cases.fuzzy-tie-break-asc-and-desc-preserved]
+at = ["unit"]
+writes = []
+when.operation = "fuzzy_tie_break_preserved"
+when.text_arg = "zat"
+when.int_limit = 2
+when.int_arg = 3
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.text_output = "50,40"
+then.items = ["10", "20"]
+
+[cases.fuzzy-long-pattern-ukkonen-fallback]
+at = ["unit"]
+writes = []
+when.operation = "fuzzy_long_pattern_ukkonen"
+when.int_limit = 3
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+then.bool_output = true
+then.items = ["101", "102"]
+
+[cases.fuzzy-duplicate-upsert-and-remove-atomic]
+at = ["unit"]
+writes = []
+when.operation = "fuzzy_dup_upsert_remove"
+then.ok = false
+then.error_code = "110505"
+then.category = "conflict"
+then.int_output = 1
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.fuzzy-memory-budget-and-max-terms-atomic]
+at = ["unit"]
+writes = []
+when.operation = "fuzzy_budget_and_max_terms"
+then.ok = false
+then.error_code = "110508"
+then.category = "limit_exceeded"
+then.int_output = 110508
+then.bool_output = true
+
+[cases.fuzzy-unset-policy-and-invalid-config-rejected]
+at = ["unit"]
+writes = []
+when.operation = "fuzzy_unset_policy"
+then.ok = false
+then.error_code = "110501"
+then.category = "invalid_input"
+then.int_output = 110501
+then.int_secondary = 110501
+
+[cases.fuzzy-invalid-utf8-empty-and-multi-token-rejected]
+at = ["unit"]
+writes = []
+when.operation = "fuzzy_invalid_utf8_and_query"
+then.ok = false
+then.error_code = "110509"
+then.category = "invalid_input"
+then.int_output = 110507
+then.int_secondary = 110507
+
+[cases.fuzzy-zero-value-closed-and-canceled-ctx-rejected]
+at = ["unit"]
+writes = []
+when.operation = "fuzzy_zero_closed_canceled"
+then.ok = false
+then.error_code = "110502"
+then.category = "invalid_input"
+then.int_output = 110504
+then.int_secondary = 110503
+then.int_tertiary = 110510

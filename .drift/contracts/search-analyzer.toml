@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "search-analyzer"
-intent = "Verify deterministic Unicode 16.0.0 NFC normalization and ASCII case folding, locale-guarded Turkic case folding, position-preserving stopword removal, token length/count bounds, canonical order- and seed-independent AnalyzerConfig fingerprinting, error-atomic analyze_into, invalid UTF-8 rejection, unset policy and zero-value fail-closed, and combining-run limits in search.analyzer."
+intent = "Verify deterministic Unicode profile NFC and NFKC normalization, ASCII and locale-guarded Turkic case folding, position-preserving stopword removal, token length/count bounds, canonical profile-bound AnalyzerConfig fingerprinting, error-atomic analyze_into, invalid UTF-8 rejection, unset policy and zero-value fail-closed, and profile-aware combining-run limits in search.analyzer."
 
 [use]
 profile = "search-api@1"
@@ -121,6 +121,30 @@ when.int_limit = 2
 then.ok = false
 then.error_code = "110104"
 then.category = "limit_exceeded"
+
+[cases.analyzer-unicode-profile-u18-nfkc-and-combining-freeze]
+at = ["unit"]
+writes = []
+when.operation = "unicode_profile_u18_delta"
+when.int_limit = 2
+then.ok = false
+then.error_code = "110104"
+then.category = "limit_exceeded"
+then.bool_output = true
+then.bool_secondary = true
+then.int_secondary = 110101
+then.items = ["gas"]
+
+[cases.analyzer-fingerprint-for-profile-and-table-hash]
+at = ["unit"]
+writes = []
+when.operation = "fingerprint_for_profile"
+when.samples = ["the"]
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.int_secondary = 110101
 
 [approval]
 behavior_ref = "dr2b:3cbe4d2eb6f1"

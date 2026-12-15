@@ -3,12 +3,14 @@ module main
 import base.context as bctx
 import base.errors
 import codec
+import codec.text as ctext
 import collections.hash
 import kernels
 import kernels.random
 import search
 import search.analyzer
 import search.fulltext
+import search.fuzzy
 import search.quantize
 import search.vector
 import storage
@@ -232,6 +234,33 @@ fn run() ! {
 		qres.destroy()
 	}
 	assert qres.len() == 1
+
+	mut fz := fuzzy.new_index(fuzzy.IndexConfig{
+		analyzer:            az_cfg
+		unicode_profile:     ctext.UnicodeProfile.u18_0
+		unit:                .codepoints
+		tie_break:           .term_id_asc
+		max_terms:           32
+		max_term_units:      64
+		memory_budget_bytes: 65536
+		hash_seed:           hash.HashSeed{
+			k0: 5
+			k1: 6
+		}
+	})!
+	defer {
+		fz.destroy()
+	}
+	fz.add(1, 'temperature')!
+	fz.add(2, 'pressure')!
+	mut fzres := fz.search(&ctx, 'temperatur', fuzzy.SearchOptions{
+		top_k:        2
+		max_distance: 2
+	})!
+	defer {
+		fzres.destroy()
+	}
+	assert fzres.len() == 1 && fzres.at(0)!.term_id == 1
 	println('search example ok')
 }
 

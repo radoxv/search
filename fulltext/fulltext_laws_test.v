@@ -326,3 +326,261 @@ fn test_law_tf_monotonicity_and_churn_roundtrip() ! {
 		assert math.abs(res1.at(i)!.score - res2.at(i)!.score) < 1e-12
 	}
 }
+
+// Independent brute-force linear positional intersection oracle (no galloping, no shortest-list
+// driver, no leapfrog) verifying AC-63 bit-exact match and BM25 score parity across imbalanced
+// position lists, repeated phrase tokens, stopword gaps, and edge deltas.
+fn oracle_phrase_matches(doc_tokens []string, ts &analyzer.TokenStream, p0 int) bool {
+	m := ts.len()
+	if m == 0 {
+		return false
+	}
+	first := ts.term_str(0) or { return false }
+	for start := 0; start < doc_tokens.len; start++ {
+		if doc_tokens[start] != first {
+			continue
+		}
+		mut ok := true
+		for i := 1; i < m; i++ {
+			tm := ts.meta(i) or { return false }
+			tok := ts.term_str(i) or { return false }
+			target := start + (tm.position - p0)
+			if target < 0 || target >= doc_tokens.len || doc_tokens[target] != tok {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+fn oracle_phrase_bm25(doc_raw_tokens [][]string, ts &analyzer.TokenStream, doc_idx int) f64 {
+	// Sum exact BM25 score across unique phrase terms (matching fulltext.eval_phrase_node).
+	m := ts.len()
+	n := doc_raw_tokens.len
+	if m == 0 || n == 0 {
+		return 0.0
+	}
+	mut total_len := 0
+	for dt in doc_raw_tokens {
+		for w in dt {
+			if w != 'the' {
+				total_len++
+			}
+		}
+	}
+	mut dl := 0
+	for w in doc_raw_tokens[doc_idx] {
+		if w != 'the' {
+			dl++
+		}
+	}
+	avgdl := f64(total_len) / f64(n)
+	mut sum := 0.0
+	for i in 0 .. m {
+		tok := ts.term_str(i) or { continue }
+		// Deduplicate phrase terms.
+		mut seen := false
+		for prev in 0 .. i {
+			pt := ts.term_str(prev) or { continue }
+			if pt == tok {
+				seen = true
+				break
+			}
+		}
+		if seen {
+			continue
+		}
+		mut df := 0
+		for dt in doc_raw_tokens {
+			for w in dt {
+				if w == tok {
+					df++
+					break
+				}
+			}
+		}
+		mut tf := 0
+		for w in doc_raw_tokens[doc_idx] {
+			if w == tok {
+				tf++
+			}
+		}
+		if df == 0 || tf == 0 {
+			continue
+		}
+		idf := math.log(1.0 + (f64(n) - f64(df) + 0.5) / (f64(df) + 0.5))
+		k1 := 1.2
+		b := 0.75
+		dl_norm := 1.0 - b + b * f64(dl) / avgdl
+		sum += idf * (f64(tf) * (1.0 + 1.0 / k1)) / (f64(tf) / k1 + dl_norm)
+	}
+	return sum
+}
+
+fn check_ac63_phrase_against_oracle(idx &Index, az &analyzer.Analyzer, bg &bctx.Context, doc_raw_tokens [][]string, phrase string) ! {
+	mut ts := az.analyze(phrase)!
+	defer {
+		ts.destroy()
+	}
+	m0 := ts.meta(0)!
+	lim := QueryLimits{ max_nodes: 16, max_depth: 4, max_text_bytes: 128 }
+	mut q := phrase_query(phrase, lim)!
+	defer {
+		q.destroy()
+	}
+	mut res := idx.search(bg, &q, SearchOptions{
+		top_k:     64
+		threshold: .none_threshold
+	})!
+	defer {
+		res.destroy()
+	}
+
+	mut expected_count := 0
+	for di in 0 .. doc_raw_tokens.len {
+		did := DocId(di + 1)
+		want := oracle_phrase_matches(doc_raw_tokens[di], &ts, m0.position)
+		mut got := false
+		mut got_score := 0.0
+		for h in res.hits_view() {
+			if h.doc_id == did {
+				got = true
+				got_score = h.score
+				break
+			}
+		}
+		assert got == want
+		if want {
+			exp_score := oracle_phrase_bm25(doc_raw_tokens, &ts, di)
+			assert math.abs(got_score - exp_score) < 1e-12
+			expected_count++
+		}
+	}
+	assert res.len() == expected_count
+}
+
+fn test_law_ac63_positional_skip_intersection_matches_linear_oracle() ! {
+	mut sw := ['the']
+	defer {
+		unsafe { (&array(&sw)).free() }
+	}
+	az_cfg := analyzer.AnalyzerConfig{
+		version:            .v1
+		tokenizer:          .ascii_alnum
+		normalize:          .none_norm
+		case_fold:          .ascii_lower
+		min_token_bytes:    1
+		max_token_bytes:    32
+		max_tokens_per_doc: 1024
+		max_input_bytes:    16384
+		max_output_bytes:   16384
+		max_combining_run:  8
+		max_stopwords:      8
+		stopwords:          sw
+		stopword_seed:      hash.HashSeed{ k0: 1, k1: 2 }
+	}
+	cfg := IndexConfig{
+		analyzer:            az_cfg
+		positions:           .with_positions
+		bm25:                Bm25Params{ k1: 1.2, b: 0.75, idf_mode: .lucene_non_negative }
+		tie_break:           .doc_id_asc
+		max_docs:            64
+		max_terms:           64
+		max_tags:            16
+		query_limits:        QueryLimits{ max_nodes: 32, max_depth: 8, max_text_bytes: 512 }
+		max_containers:      16
+		memory_budget_bytes: 4194304
+		hash_seed:           hash.HashSeed{ k0: 5, k1: 6 }
+		checksum:            .crc32c
+	}
+	mut idx := new_index(cfg)!
+	defer {
+		idx.destroy()
+	}
+
+	// Build deterministic corpus with heavily skewed frequencies, repeated tokens, and stopword gaps.
+	vocab := ['a', 'a', 'a', 'a', 'a', 'b', 'b', 'c', 'the', 'rare']
+	defer {
+		unsafe { (&array(&vocab)).free() }
+	}
+	mut rng := random.seeded(random.seed_from_u64(0xac63_0001), .pcg32_v1)!
+	mut doc_raw_tokens := [][]string{cap: 30}
+	unsafe { doc_raw_tokens.flags.set(.noslices) }
+	defer {
+		for i in 0 .. doc_raw_tokens.len {
+			unsafe { (&array(&doc_raw_tokens[i])).free() }
+		}
+		unsafe { doc_raw_tokens.free() }
+	}
+	for d := 1; d <= 30; d++ {
+		len := 12 + int(rng.next_u64_bounded(120)!)
+		mut toks := []string{cap: len}
+		mut body_buf := []u8{cap: len * 6}
+		unsafe {
+			toks.flags.set(.noslices)
+			body_buf.flags.set(.noslices)
+		}
+		mut pushed := false
+		defer {
+			unsafe {
+				if body_buf.cap > 0 {
+					body_buf.free()
+				}
+				if !pushed {
+					(&array(&toks)).free()
+				}
+			}
+		}
+		for j in 0 .. len {
+			w := if j == 0 && d % 5 == 0 {
+				'rare'
+			} else if j == len - 1 && d % 3 == 0 {
+				'rare'
+			} else {
+				vocab[int(rng.next_u64_bounded(u64(vocab.len))!)]
+			}
+			toks << w
+			if j > 0 {
+				body_buf << u8(` `)
+			}
+			for ch in 0 .. w.len {
+				body_buf << w[ch]
+			}
+		}
+		body := body_buf.bytestr()
+		defer {
+			unsafe { body.free() }
+		}
+		idx.add(Document{ id: DocId(d), body: body })!
+		doc_raw_tokens << toks
+		pushed = true
+	}
+
+	// Test diverse phrases: rare-last, rare-middle, rare-first, repeated tokens, stopword gap, near-miss.
+	phrases := [
+		'a rare',
+		'rare a',
+		'a rare a',
+		'a a rare',
+		'a the rare',
+		'a a a',
+		'b a b',
+		'a b c',
+		'rare the b',
+	]
+	defer {
+		unsafe { (&array(&phrases)).free() }
+	}
+	bg := bctx.background()
+	mut az := analyzer.new_analyzer(az_cfg)!
+	defer {
+		az.destroy()
+	}
+	for phrase in phrases {
+		check_ac63_phrase_against_oracle(&idx, &az, &bg, doc_raw_tokens, phrase)!
+	}
+}

@@ -10,6 +10,7 @@ import base.context as bctx
 import base.errors
 import base.resources
 import codec
+import codec.text as ctext
 import collections.bitset
 import collections.hash
 import math
@@ -19,6 +20,7 @@ import sync.stdatomic
 // Fixed binary framing constants for SFTS snapshots.
 pub const fulltext_magic = [u8(`S`), `F`, `T`, `S`]!
 pub const fulltext_format_version = u16(1)
+pub const fulltext_format_version_v2 = u16(2)
 
 // Local stable error codes for module search.fulltext (110200..110299).
 pub const err_invalid_config = 110201
@@ -37,6 +39,7 @@ pub const err_deadline_exceeded = 110213
 pub const err_invalid_context = 110214
 pub const err_invalid_utf8 = 110215
 pub const err_storage_failed = 110216
+pub const err_migration_conflict = 110217
 
 // RemoveResult reports whether a remove() call deleted an existing document.
 // Returning a struct rather than !bool avoids V 0.5.3 -gc none narrow-scalar memdup leaks.
@@ -621,6 +624,42 @@ pub fn (s &Snapshot) contains(doc_id DocId) bool {
 	return s.data.live_docs.contains(u32(doc_id))
 }
 
+// analyzer_fingerprint returns the canonical u64 fingerprint of the Snapshot's Analyzer.
+pub fn (s &Snapshot) analyzer_fingerprint() u64 {
+	if !s.initialized {
+		return 0
+	}
+	return s.data.az.fingerprint()
+}
+
+// unicode_profile returns the pinned UnicodeProfile of the Snapshot's Analyzer (.unset if uninitialized).
+pub fn (s &Snapshot) unicode_profile() ctext.UnicodeProfile {
+	if !s.initialized {
+		return .unset
+	}
+	return s.data.az.unicode_profile()
+}
+
+// unicode_table_hash returns the 32-byte SHA-256 UCD table digest of the Snapshot's UnicodeProfile.
+pub fn (s &Snapshot) unicode_table_hash() ![32]u8 {
+	if !s.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'snapshot is uninitialized')
+	}
+	return s.data.az.unicode_table_hash() or { return map_analyzer_err(err) }
+}
+
+// verify_analyzer fails closed with err_analyzer_mismatch (110211) if s does not match (cfg, profile).
+pub fn (s &Snapshot) verify_analyzer(cfg analyzer.AnalyzerConfig, profile ctext.UnicodeProfile) ! {
+	if !s.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'snapshot is uninitialized')
+	}
+	validate_fulltext_profile(profile)!
+	expected_fp := cfg.fingerprint_for(profile) or { return map_analyzer_err(err) }
+	if s.data.az.unicode_profile() != profile || s.data.az.fingerprint() != expected_fp {
+		return errors.new_literal(err_analyzer_mismatch, .conflict, 'snapshot analyzer profile or fingerprint mismatch')
+	}
+}
+
 // search evaluates a structured Query against this immutable Snapshot.
 pub fn (s &Snapshot) search(ctx &bctx.Context, q &Query, opts SearchOptions) !SearchResult {
 	if !s.initialized {
@@ -629,10 +668,36 @@ pub fn (s &Snapshot) search(ctx &bctx.Context, q &Query, opts SearchOptions) !Se
 	return s.data.search_query_data(ctx, q, opts, s.rev)
 }
 
+// search_with_profile verifies expected_profile against the Snapshot's UnicodeProfile
+// (failing closed with err_analyzer_mismatch on divergence) before evaluating q.
+pub fn (s &Snapshot) search_with_profile(ctx &bctx.Context, q &Query, expected_profile ctext.UnicodeProfile, opts SearchOptions) !SearchResult {
+	if !s.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'snapshot is uninitialized')
+	}
+	validate_fulltext_profile(expected_profile)!
+	if s.data.az.unicode_profile() != expected_profile {
+		return errors.new_literal(err_analyzer_mismatch, .conflict, 'snapshot unicode profile mismatch')
+	}
+	return s.data.search_query_data(ctx, q, opts, s.rev)
+}
+
 // search_text analyzes raw_query with mode and evaluates it against this immutable Snapshot.
 pub fn (s &Snapshot) search_text(ctx &bctx.Context, raw_query string, mode MultiTermMode, opts SearchOptions) !SearchResult {
 	if !s.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'snapshot is uninitialized')
+	}
+	return s.data.search_text_data(ctx, raw_query, mode, opts, s.rev)
+}
+
+// search_text_with_profile verifies expected_profile against the Snapshot's UnicodeProfile
+// (failing closed with err_analyzer_mismatch on divergence) before evaluating raw_query.
+pub fn (s &Snapshot) search_text_with_profile(ctx &bctx.Context, raw_query string, mode MultiTermMode, expected_profile ctext.UnicodeProfile, opts SearchOptions) !SearchResult {
+	if !s.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'snapshot is uninitialized')
+	}
+	validate_fulltext_profile(expected_profile)!
+	if s.data.az.unicode_profile() != expected_profile {
+		return errors.new_literal(err_analyzer_mismatch, .conflict, 'snapshot unicode profile mismatch')
 	}
 	return s.data.search_text_data(ctx, raw_query, mode, opts, s.rev)
 }
@@ -650,6 +715,20 @@ pub fn (s &Snapshot) search_text_filtered(ctx &bctx.Context, raw_query string, m
 		return errors.new_literal(err_uninitialized, .invalid_input, 'snapshot is uninitialized')
 	}
 	check_allow_ids(allow_ids)!
+	return s.data.search_text_filtered_data(ctx, raw_query, mode, allow_ids, opts, s.rev)
+}
+
+// search_text_filtered_with_profile verifies expected_profile against the Snapshot's UnicodeProfile
+// (failing closed with err_analyzer_mismatch on divergence) before evaluating filtered raw_query.
+pub fn (s &Snapshot) search_text_filtered_with_profile(ctx &bctx.Context, raw_query string, mode MultiTermMode, allow_ids &bitset.Bitmap, expected_profile ctext.UnicodeProfile, opts SearchOptions) !SearchResult {
+	if !s.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'snapshot is uninitialized')
+	}
+	validate_fulltext_profile(expected_profile)!
+	check_allow_ids(allow_ids)!
+	if s.data.az.unicode_profile() != expected_profile {
+		return errors.new_literal(err_analyzer_mismatch, .conflict, 'snapshot unicode profile mismatch')
+	}
 	return s.data.search_text_filtered_data(ctx, raw_query, mode, allow_ids, opts, s.rev)
 }
 
@@ -672,13 +751,19 @@ mut:
 	initialized bool
 }
 
-// new_index validates cfg and constructs an empty fulltext.Index.
-pub fn new_index(cfg IndexConfig) !Index {
-	st := new_fulltext_state(cfg)!
+// new_index_with_profile validates cfg and profile and constructs an empty fulltext.Index
+// pinned to the explicit UnicodeProfile. Fails closed on .unset profile.
+pub fn new_index_with_profile(cfg IndexConfig, profile ctext.UnicodeProfile) !Index {
+	st := new_fulltext_state_with_profile(cfg, profile)!
 	return Index{
 		state:       st
 		initialized: true
 	}
+}
+
+// new_index validates cfg and constructs an empty fulltext.Index under the frozen legacy .u16_0 profile.
+pub fn new_index(cfg IndexConfig) !Index {
+	return new_index_with_profile(cfg, .u16_0)
 }
 
 // clone_handle acquires an additional ref-counted handle for safe cross-thread sharing.
@@ -811,6 +896,9 @@ pub fn (mut idx Index) remove(doc_id DocId) !RemoveResult {
 	if st.closed {
 		return errors.new_literal(err_closed, .closed, 'index is closed')
 	}
+	if st.rev == max_u64 {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'fulltext revision counter exhausted')
+	}
 	if !st.data.doc_map.contains(u64(doc_id)) {
 		return RemoveResult{
 			removed: false
@@ -882,6 +970,56 @@ pub fn (idx &Index) analyzer_fingerprint() u64 {
 		return 0
 	}
 	return idx.state.az_fp
+}
+
+// unicode_profile returns the pinned UnicodeProfile of the index (.unset if uninitialized).
+pub fn (idx &Index) unicode_profile() ctext.UnicodeProfile {
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return .unset
+	}
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	return st.data.az.unicode_profile()
+}
+
+// unicode_table_hash returns the canonical 32-byte SHA-256 UCD table digest of the index's profile.
+pub fn (idx &Index) unicode_table_hash() ![32]u8 {
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'index is uninitialized')
+	}
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'index is closed')
+	}
+	return st.data.az.unicode_table_hash() or { return map_analyzer_err(err) }
+}
+
+// verify_analyzer fails closed with err_analyzer_mismatch (110211) if idx's active
+// UnicodeProfile or canonical fingerprint differs from (cfg, profile).
+pub fn (idx &Index) verify_analyzer(cfg analyzer.AnalyzerConfig, profile ctext.UnicodeProfile) ! {
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'index is uninitialized')
+	}
+	validate_fulltext_profile(profile)!
+	expected_fp := cfg.fingerprint_for(profile) or { return map_analyzer_err(err) }
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'index is closed')
+	}
+	if st.data.az.unicode_profile() != profile || st.az_fp != expected_fp {
+		return errors.new_literal(err_analyzer_mismatch, .conflict, 'index analyzer profile or fingerprint mismatch')
+	}
 }
 
 // stats returns descriptive index counts, average length, revision, and memory usage.
@@ -998,6 +1136,28 @@ pub fn (idx &Index) search(ctx &bctx.Context, q &Query, opts SearchOptions) !Sea
 	return st.data.search_query_data(ctx, q, opts, st.rev)
 }
 
+// search_with_profile verifies expected_profile against the index's UnicodeProfile
+// (failing closed with err_analyzer_mismatch on divergence) before evaluating q.
+pub fn (idx &Index) search_with_profile(ctx &bctx.Context, q &Query, expected_profile ctext.UnicodeProfile, opts SearchOptions) !SearchResult {
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'index is uninitialized')
+	}
+	validate_fulltext_profile(expected_profile)!
+	check_ctx(ctx)!
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'index is closed')
+	}
+	if st.data.az.unicode_profile() != expected_profile {
+		return errors.new_literal(err_analyzer_mismatch, .conflict, 'index unicode profile mismatch')
+	}
+	return st.data.search_query_data(ctx, q, opts, st.rev)
+}
+
 // search_text analyzes raw_query, combines terms according to mode, and returns BM25 hits.
 pub fn (idx &Index) search_text(ctx &bctx.Context, raw_query string, mode MultiTermMode, opts SearchOptions) !SearchResult {
 	if !idx.initialized || idx.state == unsafe { nil } {
@@ -1011,6 +1171,28 @@ pub fn (idx &Index) search_text(ctx &bctx.Context, raw_query string, mode MultiT
 	}
 	if st.closed {
 		return errors.new_literal(err_closed, .closed, 'index is closed')
+	}
+	return st.data.search_text_data(ctx, raw_query, mode, opts, st.rev)
+}
+
+// search_text_with_profile verifies expected_profile against the index's UnicodeProfile
+// (failing closed with err_analyzer_mismatch on divergence) before evaluating raw_query.
+pub fn (idx &Index) search_text_with_profile(ctx &bctx.Context, raw_query string, mode MultiTermMode, expected_profile ctext.UnicodeProfile, opts SearchOptions) !SearchResult {
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'index is uninitialized')
+	}
+	validate_fulltext_profile(expected_profile)!
+	check_ctx(ctx)!
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'index is closed')
+	}
+	if st.data.az.unicode_profile() != expected_profile {
+		return errors.new_literal(err_analyzer_mismatch, .conflict, 'index unicode profile mismatch')
 	}
 	return st.data.search_text_data(ctx, raw_query, mode, opts, st.rev)
 }
@@ -1030,6 +1212,29 @@ pub fn (idx &Index) search_text_filtered(ctx &bctx.Context, raw_query string, mo
 	}
 	if st.closed {
 		return errors.new_literal(err_closed, .closed, 'index is closed')
+	}
+	return st.data.search_text_filtered_data(ctx, raw_query, mode, allow_ids, opts, st.rev)
+}
+
+// search_text_filtered_with_profile verifies expected_profile against the index's UnicodeProfile
+// (failing closed with err_analyzer_mismatch on divergence) before evaluating filtered raw_query.
+pub fn (idx &Index) search_text_filtered_with_profile(ctx &bctx.Context, raw_query string, mode MultiTermMode, allow_ids &bitset.Bitmap, expected_profile ctext.UnicodeProfile, opts SearchOptions) !SearchResult {
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'index is uninitialized')
+	}
+	validate_fulltext_profile(expected_profile)!
+	check_allow_ids(allow_ids)!
+	check_ctx(ctx)!
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'index is closed')
+	}
+	if st.data.az.unicode_profile() != expected_profile {
+		return errors.new_literal(err_analyzer_mismatch, .conflict, 'index unicode profile mismatch')
 	}
 	return st.data.search_text_filtered_data(ctx, raw_query, mode, allow_ids, opts, st.rev)
 }

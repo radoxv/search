@@ -8,11 +8,12 @@
 
 ## 1. Responsibilities
 
-Provides deterministic, versioned Unicode 16.0.0 text analysis for full-text
-indexing and querying:
+Provides deterministic, versioned Unicode text analysis (frozen Unicode 16.0.0
+legacy default and explicit Unicode 18.0.0 profile via `codec.text`) for
+full-text and fuzzy indexing and querying:
 1. Strict RFC 3629 UTF-8 validation (`kernels.bytes.validate_utf8`) and
    explicit UAX #15 normalization (`.none_norm`, `.nfc`, `.nfd`, `.nfkc`,
-   `.nfkd`) delegated directly to `codec.text`.
+   `.nfkd`) delegated directly to `codec.text.normalize_with_profile`.
 2. Explicit tokenization modes (`.whitespace`, `.ascii_alnum`,
    `.unicode_word`) and explicit case folding (`.none_fold`, `.ascii_lower`,
    `.turkic_lower` with BCP 47 locale guard via `codec.text.parse_locale`).
@@ -20,9 +21,12 @@ indexing and querying:
    `collections.text.Interner` (no hidden default language stopword lists).
    Stopword elimination increments token `position` without emitting a token,
    preserving exact positional gaps for phrase queries.
-4. Canonical semantic `AnalyzerConfig.fingerprint() !u64` (order-independent
-   over stopwords, independent of runtime `stopword_seed`) used by
-   `search.fulltext` to fail closed on analyzer-version mismatch during reload.
+4. Canonical semantic `AnalyzerConfig.fingerprint_for(profile) !u64` (and
+   frozen `.u16_0` `fingerprint() !u64`), order-independent over stopwords,
+   independent of runtime `stopword_seed`, and binding `UnicodeProfile` plus
+   `codec.text.UnicodeProfile.table_hash()` for `.u18_0`, used by
+   `search.fulltext` to fail closed on profile/analyzer mismatch during reload
+   or query.
 5. Contiguous single-buffer `TokenStream` (zero per-token string heap
    allocations) and error-atomic `analyze_into`.
 
@@ -42,6 +46,7 @@ indexing and querying:
 
 ```v
 pub const analyzer_format_version = u16(1)
+pub const analyzer_profile_format_version = u16(2)
 
 pub enum AnalyzerVersion { unset, v1 }
 pub enum TokenizerMode { unset, whitespace, ascii_alnum, unicode_word }
@@ -67,6 +72,7 @@ pub:
 }
 pub fn (c AnalyzerConfig) validate() !
 pub fn (c AnalyzerConfig) fingerprint() !u64
+pub fn (c AnalyzerConfig) fingerprint_for(profile text.UnicodeProfile) !u64
 
 pub struct TokenMeta {
 pub:
@@ -89,8 +95,12 @@ pub fn (mut ts TokenStream) destroy()
 
 pub struct Analyzer { ... }
 pub fn new_analyzer(cfg AnalyzerConfig) !Analyzer
+pub fn new_analyzer_with_profile(cfg AnalyzerConfig, profile text.UnicodeProfile) !Analyzer
 pub fn (a &Analyzer) is_valid() bool
 pub fn (a &Analyzer) version() AnalyzerVersion
+pub fn (a &Analyzer) unicode_profile() text.UnicodeProfile
+pub fn (a &Analyzer) unicode_table_hash() ![32]u8
+pub fn (a &Analyzer) unicode_table_hash_hex() !string
 pub fn (a &Analyzer) fingerprint() u64
 pub fn (a &Analyzer) stopword_count() int
 pub fn (a &Analyzer) analyze(input string) !TokenStream
@@ -119,7 +129,11 @@ pub fn (mut a Analyzer) destroy()
 - `.unicode_word` segments on Unicode whitespace, ASCII punctuation/symbols,
   and Unicode general punctuation/symbol ranges while retaining combining marks
   inside words; full CLDR/ICU dictionary-based segmentation (e.g. CJK/Thai)
-  and language-specific stemmers are intentionally out of scope for `0.1.0`.
+  and language-specific stemmers remain intentionally out of scope.
+- Under `.u16_0`, both `fingerprint()` and the `.none_norm` combining-mark
+  classifier (`is_combining_mark_cp`) stay frozen bit-for-bit for backward
+  compatibility with existing SFTS v1 snapshots; under `.u18_0`, combining-mark
+  classification delegates to `codec.text.UnicodeProfile.is_combining_mark`.
 - Stopwords in `AnalyzerConfig.stopwords` are normalized and case-folded with
   the same `normalize` and `case_fold` policy as documents so stopword matching
   is invariant to input composition/case.

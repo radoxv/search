@@ -3,12 +3,12 @@
 DRIFT schema `0.3` is the sole authoritative source for approved behavioural
 contracts (pins in `tools/drift/cli-version` and `tools/drift/revision`).
 `README.md` and `docs/modules/*.md` explain the API; they never override
-approved contracts. Approval of `.drift/config.toml` and all 5 contracts
+approved contracts. Approval of `.drift/config.toml` and all 6 contracts
 remains strictly owner-controlled (`drift approve`).
 
-## Contract Plan (5 Modules / 54 Cases)
+## Contract Plan (6 Modules / 69 Cases)
 
-All 5 contracts (`<= 12` cases each) use the typed `search-api@1` profile
+All 6 contracts use the typed `search-api@1` profile
 (`.drift/profiles/search-api@1.toml`), where:
 - Every contract declares `scope.indirect = "none"` (never `"unknown"`) and
   complete `bind.code` coverage verified by `drift sweep .drift/contracts --root . --json`.
@@ -24,15 +24,16 @@ All 5 contracts (`<= 12` cases each) use the typed `search-api@1` profile
 
 | Contract file | Module | Code binding | Cases |
 | --- | --- | --- | ---: |
-| `.drift/contracts/search-analyzer.toml` | `search.analyzer` | `analyzer/*.v` | 10 |
-| `.drift/contracts/search-fulltext.toml` | `search.fulltext` | `fulltext/*.v` | 12 |
+| `.drift/contracts/search-analyzer.toml` | `search.analyzer` | `analyzer/*.v` | 12 |
+| `.drift/contracts/search-fulltext.toml` | `search.fulltext` | `fulltext/*.v` | 15 |
+| `.drift/contracts/search-fuzzy.toml` | `search.fuzzy` | `fuzzy/*.v` | 10 |
 | `.drift/contracts/search-vector.toml` | `search.vector` | `vector/*.v` | 12 |
 | `.drift/contracts/search-quantize.toml` | `search.quantize` | `quantize/*.v` | 10 |
 | `.drift/contracts/search-core.toml` | `search` | `*.v` | 10 |
 
-## Case Scenario & Slot Mapping Registry (54 Cases)
+## Case Scenario & Slot Mapping Registry (69 Cases)
 
-### `search-analyzer` (10 cases)
+### `search-analyzer` (12 cases)
 
 - **`analyzer-unicode-nfc-and-ascii-fold`:** analyze decomposed UTF-8 (`"Cafe\u0301 Temperature-42!"`) with `.unicode_word`, `.nfc`, `.ascii_lower` -> `ok = true`, `int_output = 3`, `items = ["café", "temperature", "42"]`, matching precomposed `"Café"` byte-for-byte (`bool_output = true`).
 - **`analyzer-turkic-case-fold-and-locale-guard`:** `.turkic_lower` with locale `"tr"` folds `"I\u0130"` (`"Iİ"`) to `items = ["ıi"]` (`ok = true`, `bool_output = true`); `.turkic_lower` with locale `"en"` fails `int_secondary = 110107` (`err_invalid_locale`).
@@ -44,8 +45,10 @@ All 5 contracts (`<= 12` cases each) use the typed `search-api@1` profile
 - **`analyzer-unset-policy-rejected`:** `AnalyzerConfig` with `.unset` `tokenizer` fails `110101` (`invalid_input`).
 - **`analyzer-zero-value-rejected`:** zero-value `Analyzer{}.analyze("hi")` fails `110102` (`invalid_input`).
 - **`analyzer-combining-run-limit-enforced`:** input with combining mark run exceeding `max_combining_run = 2` fails `110104` (`limit_exceeded`).
+- **`analyzer-unicode-profile-u18-nfkc-and-combining-freeze`:** under `.u18_0` NFKC decomposes `U+A7F1` to `'s'` (`items = ["gas"]`, `bool_output = true`) and enforces UCD combining-mark limits on `U+05C8` (`110104`, `limit_exceeded`), while `.u16_0` preserves frozen legacy behavior (`bool_secondary = true`) and `.unset` fails `int_secondary = 110101`.
+- **`analyzer-fingerprint-for-profile-and-table-hash`:** `fingerprint_for(.u16_0)` matches legacy `fingerprint()` and differs from `fingerprint_for(.u18_0)` (`bool_output = true`), UCD table hashes differ (`bool_secondary = true`), and `.unset` fails `int_secondary = 110101`.
 
-### `search-fulltext` (12 cases)
+### `search-fulltext` (15 cases)
 
 - **`fulltext-add-and-bm25-ranking-order`:** index 3 documents (`doc 1`: `"temperature temperature"`, `dl = 2`; `doc 2`: `"temperature sensor ambient log"`, `dl = 4`; `doc 3`: `"humidity valve"`, `dl = 2`, so `N = 3, avgdl = 8/3, df = 2`, `k1 = 1.2, b = 0.75`, `.lucene_non_negative`); `search_text("temperature", .all_terms)` returns `items = ["1", "2"]`, `int_output = 2`, `bool_output = true`, and `text_output` records exact 4-decimal BM25 scores (`"0.6951,0.3902"`, verified against independent exact formula so a TF-only scorer cannot pass!).
 - **`fulltext-bm25-deterministic-tie-break`:** two identical-body documents (`id = 5`, `id = 2`) yield equal BM25 scores; `.doc_id_asc` returns `items = ["2", "5"]` and `.doc_id_desc` returns `text_output = "5,2"` (`bool_output = true`).
@@ -59,6 +62,22 @@ All 5 contracts (`<= 12` cases each) use the typed `search-api@1` profile
 - **`fulltext-corrupt-payload-rejected`:** flip 1 byte in `encode_bytes()` output -> `decode_bytes` fails `110210` (`corrupt`).
 - **`fulltext-memory-budget-and-query-depth-atomic`:** tight `memory_budget_bytes` rejects oversized `add` with `110208` (`limit_exceeded`) leaving `doc_count` unchanged (`bool_output = true`), and query exceeding `QueryLimits.max_depth` fails `int_output = 110208`.
 - **`fulltext-zero-value-unset-and-canceled-ctx-rejected`:** zero-value `Index{}` fails `110202` (`invalid_input`), `.unset` config fails `int_output = 110201`, `DocId(0)` fails `int_secondary = 110204`, and canceled `bctx.Context` fails `int_tertiary = 110212`.
+- **`fulltext-unicode-profile-sfts-compat-and-mismatch`:** `.u16_0` emits SFTS v1 and `.u18_0` emits SFTS v2 (`bool_output = true`, `items = ["1"]`); cross-profile reload (`.u16_0` <-> `.u18_0`) and query-time `search_text_with_profile` mismatch all fail closed with `110211` (`conflict`, `bool_secondary = true`).
+- **`fulltext-shadow-migration-plan-and-cutover`:** `plan_shadow_migration` declares `sfts_contains_raw_documents == false`, `requires_raw_document_source == true`, `requires_mutation_journal == true` (`bool_output = true`); tight storage quota fails `int_output = 110208`; `ShadowBuilder` backfills raw docs, replays monotonic `.upsert`/`.remove` journal entries, rejects unquiesced cutover with `int_secondary = 110217`, and switches cleanly to `.u18_0` (`int_tertiary = 3`, `items = ["1"]`, `bool_secondary = true`).
+- **`fulltext-phrase-skip-intersection-parity`:** shortest-list-first galloping positional intersection matches rare-last (`items = ["3", "1"]` by BM25 length normalization, `int_output = 2`) and rare-middle (`int_secondary = 1`, `bool_output = true`) phrases bit-identically.
+
+### `search-fuzzy` (10 cases)
+
+- **`fuzzy-bytes-exact-and-dynamic-topk-oracle`:** `.bytes` dynamic-threshold scan ranks exact top-2 (`items = ["1", "2"]`, `int_output = 2`) and tightens `final_threshold()` to `1` (`int_secondary = 1`, `bool_output = true`).
+- **`fuzzy-codepoints-utf8-multibyte-exact`:** `.codepoints` matches `"Café"` vs `"cafe"` at distance 1 (`int_output = 1`, `items = ["1"]`) where `.bytes` requires distance 2 (`int_secondary = 0`, `bool_output = true`).
+- **`fuzzy-graphemes-zwj-and-combining-exact`:** `.graphemes` under `.u18_0` treats NFD base+combining and ZWJ family emoji as single units (`items = ["10", "20"]`, `int_output = 1`, `int_secondary = 1`, `bool_output = true`).
+- **`fuzzy-tie-break-asc-and-desc-preserved`:** equal-distance ties under `.term_id_asc` (`items = ["10", "20"]`) and `.term_id_desc` (`text_output = "50,40"`) are never pruned by dynamic threshold (`bool_output = true`).
+- **`fuzzy-long-pattern-ukkonen-fallback`:** patterns `> 64` units use `kernels.edit` Ukkonen banded DP (`items = ["101", "102"]`, `int_output = 2`, `int_secondary = 1`, `bool_output = true`).
+- **`fuzzy-duplicate-upsert-and-remove-atomic`:** duplicate `add` fails `110505` (`conflict`) atomically (`bool_output = true`), `upsert` replaces term, `remove` deletes (`int_output = 1`, `bool_secondary = true`).
+- **`fuzzy-memory-budget-and-max-terms-atomic`:** tight `memory_budget_bytes` fails `110508` (`limit_exceeded`, `bool_output = true`) and `max_terms` fails `int_output = 110508`.
+- **`fuzzy-unset-policy-and-invalid-config-rejected`:** `.unset` `UnitKind`, `UnicodeProfile`, and `TieBreakPolicy` all fail `110501` (`invalid_input`).
+- **`fuzzy-invalid-utf8-empty-and-multi-token-rejected`:** malformed UTF-8 fails `110509` (`invalid_input`), empty and multi-token inputs fail `110507`.
+- **`fuzzy-zero-value-closed-and-canceled-ctx-rejected`:** zero-value `Index{}` fails `110502`, `TermId(0)` fails `int_output = 110504`, closed handle fails `int_secondary = 110503`, and canceled `bctx.Context` fails `int_tertiary = 110510`.
 
 ### `search-vector` (12 cases)
 

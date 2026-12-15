@@ -475,6 +475,200 @@ fn run_fulltext_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			cctx.destroy()
 			idx.destroy()
 		}
+		'unicode_profile_sfts_and_guard' {
+			mut cfg := drift_ft_cfg(.with_positions, .doc_id_asc, 1048576, []string{})
+			cfg = fulltext.IndexConfig{
+				...cfg
+				analyzer: analyzer.AnalyzerConfig{
+					...cfg.analyzer
+					normalize: .nfkc
+				}
+			}
+			mut idx16 := fulltext.new_index_with_profile(cfg, .u16_0)!
+			idx16.add(fulltext.Document{ id: 1, body: 'ga\xea\x9f\xb1' })!
+			raw16 := idx16.encode_bytes()!
+			meta16 := fulltext.inspect_sfts_header(raw16)!
+			mut idx18 := fulltext.new_index_with_profile(cfg, .u18_0)!
+			idx18.add(fulltext.Document{ id: 1, body: 'ga\xea\x9f\xb1' })!
+			raw18 := idx18.encode_bytes()!
+			meta18 := fulltext.inspect_sfts_header(raw18)!
+			mut dec18 := fulltext.decode_bytes_with_profile(raw18, cfg, .u18_0)!
+			mut r18 := dec18.search_text_with_profile(&bg, 'gas', .all_terms, .u18_0,
+				fulltext.SearchOptions{
+					top_k:     5
+					threshold: .none_threshold
+				})!
+			items_out = []json2.Any{cap: r18.len()}
+			for h in r18.hits_view() {
+				items_out << json2.Any('${h.doc_id}')
+			}
+			bool_out = meta16.format_version == fulltext.fulltext_format_version
+				&& meta16.unicode_profile == .u16_0
+				&& meta18.format_version == fulltext.fulltext_format_version_v2
+				&& meta18.unicode_profile == .u18_0 && r18.len() == 1
+			r18.destroy()
+
+			// Query-time profile divergence on .u18_0 index fails closed with 110211.
+			if mut badq := dec18.search_text_with_profile(&bg, 'gas', .all_terms, .u16_0,
+				fulltext.SearchOptions{
+					top_k:     5
+					threshold: .none_threshold
+				}) {
+				badq.destroy()
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			// Opening SFTS v2 (.u18_0) blob with legacy .u16_0 fails closed with 110211.
+			if mut bad16 := fulltext.decode_bytes(raw18, cfg) {
+				bad16.destroy()
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			// Opening legacy SFTS v1 (.u16_0) blob under .u18_0 fails closed with 110211.
+			if mut bad18 := fulltext.decode_bytes_with_profile(raw16, cfg, .u18_0) {
+				bad18.destroy()
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			bool_sec = int_out == 110211 && int_sec == 110211
+			unsafe {
+				raw16.free()
+				raw18.free()
+			}
+			dec18.destroy()
+			idx18.destroy()
+			idx16.destroy()
+		}
+		'shadow_migration_cutover' {
+			max_cu := int(ctx.when_int(case_id, 'int_limit')!)
+			mut cfg := drift_ft_cfg(.with_positions, .doc_id_asc, 1048576, []string{})
+			cfg = fulltext.IndexConfig{
+				...cfg
+				analyzer: analyzer.AnalyzerConfig{
+					...cfg.analyzer
+					normalize: .nfkc
+				}
+			}
+			// Quota failure check.
+			if _ := fulltext.plan_shadow_migration(fulltext.ShadowMigrationConfig{
+				source_analyzer:         cfg.analyzer
+				source_profile:          .u16_0
+				target_config:           cfg
+				target_profile:          .u18_0
+				watermark_seq:           10
+				max_catchup_entries:     max_cu
+				source_index_bytes:      4096
+				available_storage_bytes: 512
+			}) {
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			mig_cfg := fulltext.ShadowMigrationConfig{
+				source_analyzer:         cfg.analyzer
+				source_profile:          .u16_0
+				target_config:           cfg
+				target_profile:          .u18_0
+				watermark_seq:           10
+				max_catchup_entries:     max_cu
+				source_index_bytes:      4096
+				available_storage_bytes: 4194304
+			}
+			plan := fulltext.plan_shadow_migration(mig_cfg)!
+			bool_out = !plan.sfts_contains_raw_documents && plan.requires_raw_document_source
+				&& plan.requires_mutation_journal && plan.source_fingerprint != plan.target_fingerprint
+
+			mut sb := fulltext.new_shadow_builder(mig_cfg)!
+			sb.backfill_doc(fulltext.Document{ id: 1, body: 'ga\xea\x9f\xb1' })!
+			sb.backfill_doc(fulltext.Document{ id: 2, body: 'stale doc' })!
+			sb.begin_catchup()!
+			sb.apply_journal_entry(fulltext.JournalEntry{
+				seq: 11
+				op:  .upsert
+				doc: fulltext.Document{ id: 3, body: 'fresh doc' }
+			})!
+			sb.apply_journal_entry(fulltext.JournalEntry{
+				seq: 12
+				op:  .remove
+				doc: fulltext.Document{ id: 2 }
+			})!
+			if mut bad_sw := sb.finalize_for_switch(13) {
+				bad_sw.destroy()
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			sb.apply_journal_entry(fulltext.JournalEntry{
+				seq: 13
+				op:  .upsert
+				doc: fulltext.Document{ id: 4, body: 'quiesced doc' }
+			})!
+			mut target := sb.finalize_for_switch(13)!
+			int_tert = i64(target.doc_count())
+			bool_sec = sb.phase() == .switched && target.unicode_profile() == .u18_0
+				&& !target.contains(2) && target.contains(4)
+			mut rgas := target.search_text_with_profile(&bg, 'gas', .all_terms, .u18_0,
+				fulltext.SearchOptions{
+					top_k:     5
+					threshold: .none_threshold
+				})!
+			items_out = []json2.Any{cap: rgas.len()}
+			for h in rgas.hits_view() {
+				items_out << json2.Any('${h.doc_id}')
+			}
+			rgas.destroy()
+			target.destroy()
+			sb.destroy()
+		}
+		'phrase_skip_intersection' {
+			p1 := ctx.when_str(case_id, 'text_arg')!
+			p2 := ctx.when_str(case_id, 'text_extra')!
+			mut idx := fulltext.new_index(drift_ft_cfg(.with_positions, .doc_id_asc, 1048576, []string{}))!
+			idx.add(fulltext.Document{
+				id:   1
+				body: 'alpha alpha alpha alpha omega alpha alpha alpha'
+			})!
+			idx.add(fulltext.Document{
+				id:   2
+				body: 'alpha alpha beta omega beta alpha alpha'
+			})!
+			idx.add(fulltext.Document{
+				id:   3
+				body: 'alpha alpha alpha alpha alpha omega'
+			})!
+			lim := fulltext.QueryLimits{
+				max_nodes:      16
+				max_depth:      4
+				max_text_bytes: 128
+			}
+			mut q1 := fulltext.phrase_query(p1, lim)!
+			mut q2 := fulltext.phrase_query(p2, lim)!
+			mut r1 := idx.search(&bg, &q1, fulltext.SearchOptions{
+				top_k:     5
+				threshold: .none_threshold
+			})!
+			mut r2 := idx.search(&bg, &q2, fulltext.SearchOptions{
+				top_k:     5
+				threshold: .none_threshold
+			})!
+			int_out = i64(r1.len())
+			int_sec = i64(r2.len())
+			bool_out = r2.len() == 1 && r2.at(0)!.doc_id == 1
+			items_out = []json2.Any{cap: r1.len()}
+			for h in r1.hits_view() {
+				items_out << json2.Any('${h.doc_id}')
+			}
+			r2.destroy()
+			r1.destroy()
+			q2.destroy()
+			q1.destroy()
+			idx.destroy()
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -527,6 +721,9 @@ fn test_search_fulltext_contract() ! {
 		'fulltext-corrupt-payload-rejected',
 		'fulltext-memory-budget-and-query-depth-atomic',
 		'fulltext-zero-value-unset-and-canceled-ctx-rejected',
+		'fulltext-unicode-profile-sfts-compat-and-mismatch',
+		'fulltext-shadow-migration-plan-and-cutover',
+		'fulltext-phrase-skip-intersection-parity',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'search-fulltext'

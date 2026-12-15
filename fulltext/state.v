@@ -3,6 +3,7 @@ module fulltext
 import base.context as bctx
 import base.errors
 import base.resources
+import codec.text as ctext
 import collections.bitset
 import collections.hash
 import search.analyzer
@@ -357,8 +358,18 @@ fn clone_bitmap(src &bitset.Bitmap, max_containers int) !bitset.Bitmap {
 	return out
 }
 
-fn init_fulltext_data(cfg IndexConfig, az_cfg analyzer.AnalyzerConfig) !FullTextData {
-	mut az := analyzer.new_analyzer(az_cfg) or { return map_analyzer_err(err) }
+fn validate_fulltext_profile(profile ctext.UnicodeProfile) ! {
+	profile.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'unicode profile must not be unset')
+	}
+}
+
+fn init_fulltext_data(cfg IndexConfig, az_cfg analyzer.AnalyzerConfig, profile ctext.UnicodeProfile) !FullTextData {
+	validate_fulltext_profile(profile)!
+	mut az := analyzer.new_analyzer_with_profile(az_cfg, profile) or {
+		return map_analyzer_err(err)
+	}
 	mut ok := false
 	defer {
 		if !ok {
@@ -528,10 +539,11 @@ fn free_fulltext_data(mut d FullTextData) {
 	d.az.destroy()
 }
 
-fn new_fulltext_state(cfg IndexConfig) !&FullTextState {
+fn new_fulltext_state_with_profile(cfg IndexConfig, profile ctext.UnicodeProfile) !&FullTextState {
 	cfg.validate()!
+	validate_fulltext_profile(profile)!
 	mut owned_az := clone_analyzer_config(cfg.analyzer)
-	mut data := init_fulltext_data(cfg, owned_az) or {
+	mut data := init_fulltext_data(cfg, owned_az, profile) or {
 		free_analyzer_config(mut owned_az)
 		return err
 	}
@@ -549,6 +561,10 @@ fn new_fulltext_state(cfg IndexConfig) !&FullTextState {
 	}
 }
 
+fn new_fulltext_state(cfg IndexConfig) !&FullTextState {
+	return new_fulltext_state_with_profile(cfg, .u16_0)
+}
+
 fn free_fulltext_state(mut st FullTextState) {
 	free_fulltext_data(mut st.data)
 	free_analyzer_config(mut st.owned_az_cfg)
@@ -560,7 +576,9 @@ fn free_fulltext_state(mut st FullTextState) {
 }
 
 fn clone_fulltext_data(src &FullTextData, az_cfg &analyzer.AnalyzerConfig) !FullTextData {
-	mut az := analyzer.new_analyzer(*az_cfg) or { return map_analyzer_err(err) }
+	mut az := analyzer.new_analyzer_with_profile(*az_cfg, src.az.unicode_profile()) or {
+		return map_analyzer_err(err)
+	}
 	mut transferred := false
 	defer {
 		if !transferred {
@@ -925,6 +943,9 @@ fn remove_doc_locked(mut d FullTextData, doc_id DocId) {
 fn prepare_doc_locked(mut st FullTextState, doc Document, is_upsert bool) !PreparedDoc {
 	if st.closed {
 		return errors.new_literal(err_closed, .closed, 'index is closed')
+	}
+	if st.rev == max_u64 {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'fulltext revision counter exhausted')
 	}
 	d := &st.data
 	exists := d.doc_map.contains(u64(doc.id))
