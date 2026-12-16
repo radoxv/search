@@ -191,7 +191,7 @@ then.bool_output = true
 then.items = ["1", "2", "4"]
 
 [approval]
-behavior_ref = "dr2b:ca0810d8cafc"
+behavior_ref = "dr2b:1b811ff03e8a"
 assurance_ref = "dr2a:ca002a884035"
 by = "Lukasz Radkiewicz"
-at = 2026-12-15T08:37:59Z
+at = 2026-12-16T15:06:37Z
