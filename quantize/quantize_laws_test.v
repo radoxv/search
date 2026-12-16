@@ -1,6 +1,8 @@
 module quantize
 
 import base.context as bctx
+import base.errors
+import codec
 import collections.bitset
 import kernels.random
 import math
@@ -389,4 +391,191 @@ fn test_law_rabitq_unbiased_estimator_and_rerank_gain() ! {
 	assert rec_codes / 20.0 >= 0.25
 	assert rec_rr >= rec_codes
 	assert rec_rr / 20.0 >= 0.90
+}
+
+// Deterministic randomized property test for SRBQ RaBitQ binary codec:
+// verifies frame-level mutations (truncations, trailing bytes, random bit flips) and
+// valid-CRC32C semantic corruptions (header/padding/NaN/Inf/negative scalars/signed_pop/
+// zero-residual contradictions/non-unit exact-rerank vectors/duplicate IDs) all fail closed
+// with zero panics and zero -gc none leaks.
+fn test_law_srbq_codec_randomized_corruption_and_extreme_magnitudes() ! {
+	bg := bctx.background()
+	cfg_rr := RabitqConfig{
+		dim:                 8
+		metric:              .l2_squared
+		fp_mode:             .approx
+		normalize:           .raw
+		zero_norm:           .reject
+		tie_break:           .id_asc
+		rerank:              .exact_rerank
+		max_vectors:         16
+		max_containers:      8
+		memory_budget_bytes: 262144
+		seed:                random.Seed{ lo: 4242, hi: 9001 }
+		rng_algo:            .pcg32_v1
+		checksum:            .crc32c
+	}
+	mut rb := new_rabitq_index(cfg_rr)!
+	defer {
+		rb.destroy()
+	}
+	samples := [
+		0.0,
+		0.0,
+		0.0,
+		0.0,
+		0.0,
+		0.0,
+		0.0,
+		0.0,
+		1.0,
+		2.0,
+		-1.0,
+		0.5,
+		3.0,
+		-2.0,
+		1.5,
+		0.25,
+	]
+	v_tiny := [1e-200, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+	v_mid := [1e100, -1e100, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+	v_norm := [1.0, 2.0, -1.0, 0.5, 3.0, -2.0, 1.5, 0.25]
+	defer {
+		unsafe {
+			samples.free()
+			v_tiny.free()
+			v_mid.free()
+			v_norm.free()
+		}
+	}
+	_ = rb.train(&bg, samples)!
+	rb.add(1, v_norm)!
+	rb.add(2, v_tiny)!
+	rb.add(3, v_mid)!
+
+	valid_raw := rb.encode_bytes()!
+	defer {
+		unsafe { valid_raw.free() }
+	}
+	mut rt := decode_rabitq_bytes(valid_raw, cfg_rr)!
+	assert rt.len() == 3 && rt.contains(1) && rt.contains(2) && rt.contains(3)
+	rt.destroy()
+
+	// 1. Randomized byte-flip, multi-byte, truncation, and trailing-byte mutations (120 trials).
+	mut rng := random.seeded(random.seed_from_u64(0x52425101), .pcg32_v1)!
+	mut work := []u8{len: valid_raw.len, cap: valid_raw.len}
+	defer {
+		unsafe { work.free() }
+	}
+	for trial in 0 .. 120 {
+		for i in 0 .. valid_raw.len {
+			work[i] = valid_raw[i]
+		}
+		mode := trial % 4
+		if mode == 0 {
+			// Single non-zero byte flip at random offset.
+			idx := int(rng.next_u64_bounded(u64(valid_raw.len))!)
+			mask := u8(1 + int(rng.next_u64_bounded(255)!))
+			work[idx] ^= mask
+			if mut bad := decode_rabitq_bytes(work, cfg_rr) {
+				bad.destroy()
+				assert false
+			} else {
+				code := errors.code_of(err)
+				errors.destroy_error(err)
+				assert code == err_corrupt || code == err_limit_exceeded
+			}
+		} else if mode == 1 {
+			// Random 3-byte corruption.
+			for _ in 0 .. 3 {
+				idx := int(rng.next_u64_bounded(u64(valid_raw.len))!)
+				work[idx] ^= u8(1 + int(rng.next_u64_bounded(255)!))
+			}
+			if mut bad := decode_rabitq_bytes(work, cfg_rr) {
+				bad.destroy()
+				assert false
+			} else {
+				code := errors.code_of(err)
+				errors.destroy_error(err)
+				assert code == err_corrupt || code == err_limit_exceeded
+			}
+		} else if mode == 2 {
+			// Random strict truncation [0 .. valid_raw.len - 1].
+			tlen := int(rng.next_u64_bounded(u64(valid_raw.len))!)
+			trunc := unsafe { work[0..tlen] }
+			if mut bad := decode_rabitq_bytes(trunc, cfg_rr) {
+				bad.destroy()
+				assert false
+			} else {
+				code := errors.code_of(err)
+				errors.destroy_error(err)
+				assert code == err_corrupt || code == err_limit_exceeded
+			}
+		} else {
+			// Trailing garbage byte appended after valid frame.
+			mut ext := []u8{len: valid_raw.len + 1, cap: valid_raw.len + 1}
+			for i in 0 .. valid_raw.len {
+				ext[i] = valid_raw[i]
+			}
+			ext[valid_raw.len] = u8(0xaa)
+			if mut bad := decode_rabitq_bytes(ext, cfg_rr) {
+				bad.destroy()
+				unsafe { ext.free() }
+				assert false
+			} else {
+				code := errors.code_of(err)
+				errors.destroy_error(err)
+				unsafe { ext.free() }
+				assert code == err_corrupt
+			}
+		}
+	}
+
+	// 2. Valid-CRC32C semantic corruption matrix on decoded inner payload.
+	//    Layout: header(54) + centroid(8*8=64) = 118; slot_size = 29 + 8 + 64 = 101.
+	//    Slot 0 starts at 118: id(118..122), zn(122), code(123..131), r2(131..139),
+	//    scale(139..147), signed_pop(147..155), raw_vec(155..219).
+	lim := pq_codec_limits(u64(valid_raw.len))
+	fr, _ := codec.decode_frame(valid_raw, .crc32c, lim)!
+	mut p := []u8{len: fr.payload.len, cap: fr.payload.len}
+	defer {
+		unsafe { p.free() }
+	}
+	for tc in 0 .. 18 {
+		for i in 0 .. fr.payload.len {
+			p[i] = fr.payload[i]
+		}
+		match tc {
+			0 { p[0] = u8(`X`) } // bad magic
+			1 { put_u16_le(mut p, 4, u16(99)) } // bad version
+			2 { put_u32_le(mut p, 6, u32(16)) } // dim mismatch
+			3 { put_u32_le(mut p, 10, u32(32)) } // d_pad mismatch
+			4 { p[18] = u8(vector.MetricKind.cosine) } // metric mismatch
+			5 { put_u64_le(mut p, 41, u64(0xdeadbeef)) } // rotation fingerprint mismatch
+			6 { p[49] = u8(2) } // invalid trained flag
+			7 { put_u64_le(mut p, 54, math.f64_bits(math.nan())) } // NaN centroid
+			8 { put_u64_le(mut p, 54, math.f64_bits(math.inf(1))) } // +Inf centroid
+			9 { put_u32_le(mut p, 118, u32(0)) } // zero VectorId
+			10 { put_u32_le(mut p, 118 + 101, u32(1)) } // duplicate VectorId
+			11 { p[122] = u8(1) } // zero_norm flag=1 invalid for l2_squared
+			12 { p[123 + 7] |= u8(0x80) } // non-zero unused padding bit (d_pad=16)
+			13 { put_u64_le(mut p, 131, math.f64_bits(-1.0)) } // negative r2
+			14 { put_u64_le(mut p, 139, math.f64_bits(0.0)) } // r2 > 0 with scale == 0
+			15 { put_u64_le(mut p, 131, math.f64_bits(0.0)) } // r2 == 0 with non-zero scale/codes
+			16 { put_u64_le(mut p, 147, math.f64_bits(math.nan())) } // NaN signed_pop
+			17 { put_u64_le(mut p, 155, math.f64_bits(math.inf(-1))) } // -Inf raw vector
+			else {}
+		}
+		reframed := wrap_pq_frame(p)!
+		if mut bad := decode_rabitq_bytes(reframed, cfg_rr) {
+			bad.destroy()
+			unsafe { reframed.free() }
+			assert false
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			unsafe { reframed.free() }
+			assert code == err_corrupt
+		}
+	}
 }

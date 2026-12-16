@@ -1101,3 +1101,232 @@ fn test_fuzzy_grapheme_rejected_add_nfd_expansion_churn_and_max_int_k() ! {
 	r_max_bk.destroy()
 	bk_max.destroy()
 }
+
+fn test_hardening_qgram_upsert_atomicity_repeated_grams_and_dup_priority() ! {
+	bg := bctx.background()
+	// 1. QGramIndex.upsert replacing a repeated-gram term ('aaaaaaaaaa': 5 unique q-grams, 240B aux)
+	//    with a distinct-gram term ('abcdefghijklmnop': 18 unique q-grams, 864B aux) under tight budget
+	//    must fail atomically without mutating term 1 or desyncing memory accounting!
+	//    Old total = 43 + 240 = 283B. Add preflight = 43 + 12*48 = 619B <= 850B.
+	//    New actual total = 49 + 864 = 913B > 850B.
+	//    Buggy preflight estimates old_posts = 12 -> reclaim_aux = 352 -> est_extra = 512 -> 49+240+512 = 801 <= 850!
+	qcfg := QGramConfig{
+		base: IndexConfig{
+			...make_fuzzy_cfg(.bytes, .term_id_asc, .u18_0, 850)
+			max_terms:      4
+			max_term_units: 16
+		}
+		q:    3
+	}
+	mut qg := new_qgram_index(qcfg)!
+	defer {
+		qg.destroy()
+	}
+	qg.add(1, 'aaaaaaaaaa')!
+	used_before := qg.stats().memory_used_bytes
+	if _ := qg.upsert(1, 'abcdefghijklmnop') {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert qg.term_count() == 1
+	assert qg.stats().memory_used_bytes == used_before
+	mut r_old := qg.search(&bg, 'aaaaaaaaaa', SearchOptions{ top_k: 2, max_distance: 0 })!
+	assert r_old.len() == 1 && r_old.at(0)!.term_id == 1 && r_old.term_str(0)! == 'aaaaaaaaaa'
+	r_old.destroy()
+	mut r_new := qg.search(&bg, 'abcdefghijklmnop', SearchOptions{ top_k: 2, max_distance: 0 })!
+	assert r_new.len() == 0
+	r_new.destroy()
+
+	// 2. Duplicate add() on QGramIndex and DeleteIndex at tight map capacity must return
+	//    err_duplicate_term (not err_limit_exceeded).
+	dup_qcfg := QGramConfig{
+		base: IndexConfig{
+			...make_fuzzy_cfg(.bytes, .term_id_asc, .u18_0, 65536)
+			max_terms:      1
+			max_term_units: 1
+		}
+		q:    2
+	}
+	mut q_dup := new_qgram_index(dup_qcfg)!
+	defer {
+		q_dup.destroy()
+	}
+	q_dup.add(1, 'a')!
+	// Passing 'ab' (> max_term_units=1) or '' on existing ID must still report err_duplicate_term first.
+	if _ := q_dup.add(1, 'ab') {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_duplicate_term
+		errors.destroy_error(err)
+	}
+	if _ := q_dup.add(1, '') {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_duplicate_term
+		errors.destroy_error(err)
+	}
+
+	dup_dcfg := DeleteConfig{
+		base:              IndexConfig{
+			...make_fuzzy_cfg(.bytes, .term_id_asc, .u18_0, 65536)
+			max_terms:      1
+			max_term_units: 1
+		}
+		max_edit_distance: 1
+		prefix_length:     1
+	}
+	mut d_dup := new_delete_index(dup_dcfg)!
+	defer {
+		d_dup.destroy()
+	}
+	d_dup.add(1, 'a')!
+	if _ := d_dup.add(1, 'ab') {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_duplicate_term
+		errors.destroy_error(err)
+	}
+	if _ := d_dup.add(1, '') {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_duplicate_term
+		errors.destroy_error(err)
+	}
+}
+
+fn test_hardening_all_fuzzy_indices_churn_eviction_and_oracle_parity() ! {
+	bg := bctx.background()
+	words := [
+		'a',
+		'aa',
+		'aaa',
+		'aaaaa',
+		'cat',
+		'car',
+		'cart',
+		'care',
+		'café',
+		'cafe',
+		'naïve',
+		'naive',
+		'instrument',
+		'instrumentation',
+		'temperature',
+		'temperatur',
+		'zeta',
+		'alpha',
+		'beta',
+		'gamma',
+		'delta',
+		'epsilon',
+		'hello',
+		'hallo',
+	]
+	queries := ['a', 'aaaa', 'cat', 'cafe', 'instrumentatxon', 'temperatur', 'alpa', 'helo']
+	units := [UnitKind.bytes, .codepoints, .graphemes]
+	defer {
+		unsafe {
+			(&array(&words)).free()
+			(&array(&queries)).free()
+			(&array(&units)).free()
+		}
+	}
+	for u in units {
+		cfg := IndexConfig{
+			...make_fuzzy_cfg(u, .term_id_asc, .u18_0, 262144)
+			max_terms:      32
+			max_term_units: 64
+		}
+		mut oracle := new_index(cfg)!
+		mut tr := new_trie_index(cfg)!
+		mut qg := new_qgram_index(QGramConfig{ base: cfg, q: 3 })!
+		mut dl := new_delete_index(DeleteConfig{ base: cfg, max_edit_distance: 2, prefix_length: 7 })!
+		mut bk := new_bktree_index(BkTreeConfig{ base: cfg, metric: .levenshtein })!
+
+		mut rng := u64(0x9e3779b97f4a7c15) ^ u64(int(u) + 1)
+		for step in 0 .. 200 {
+			rng ^= rng << 13
+			rng ^= rng >> 7
+			rng ^= rng << 17
+			tid := TermId(1 + int(rng % u64(24)))
+			w := words[int((rng >> 8) % u64(words.len))]
+			op := int((rng >> 16) % u64(3))
+			if op == 0 {
+				// remove (eviction / slot reuse / dead-byte churn)
+				r0 := oracle.remove(tid)!
+				r1 := tr.remove(tid)!
+				r2 := qg.remove(tid)!
+				r3 := dl.remove(tid)!
+				r4 := bk.remove(tid)!
+				assert r0.removed == r1.removed && r0.removed == r2.removed
+					&& r0.removed == r3.removed && r0.removed == r4.removed
+			} else if op == 1 || oracle.contains(tid) {
+				// upsert
+				oracle.upsert(tid, w)!
+				tr.upsert(tid, w)!
+				qg.upsert(tid, w)!
+				dl.upsert(tid, w)!
+				bk.upsert(tid, w)!
+			} else {
+				// add
+				oracle.add(tid, w)!
+				tr.add(tid, w)!
+				qg.add(tid, w)!
+				dl.add(tid, w)!
+				bk.add(tid, w)!
+			}
+			if (step + 1) % 50 == 0 {
+				cnt := oracle.term_count()
+				assert tr.term_count() == cnt && qg.term_count() == cnt
+					&& dl.term_count() == cnt && bk.term_count() == cnt
+				for q in queries {
+					mut ro := oracle.search(&bg, q, SearchOptions{ top_k: 5, max_distance: 2 })!
+					mut rt := tr.search(&bg, q, AutomatonSearchOptions{
+						top_k:        5
+						max_distance: 2
+						max_states:   65536
+					})!
+					mut rq := qg.search(&bg, q, SearchOptions{ top_k: 5, max_distance: 2 })!
+					mut rd := dl.search(&bg, q, SearchOptions{ top_k: 5, max_distance: 2 })!
+					mut rb := bk.search(&bg, q, SearchOptions{ top_k: 5, max_distance: 2 })!
+					assert !rt.is_truncated()
+					assert rt.len() == ro.len() && rq.len() == ro.len()
+						&& rd.len() == ro.len() && rb.len() == ro.len()
+					for hi in 0 .. ro.len() {
+						ho := ro.at(hi)!
+						assert rt.at(hi)!.term_id == ho.term_id && rt.at(hi)!.distance == ho.distance
+						assert rq.at(hi)!.term_id == ho.term_id && rq.at(hi)!.distance == ho.distance
+						assert rd.at(hi)!.term_id == ho.term_id && rd.at(hi)!.distance == ho.distance
+						assert rb.at(hi)!.term_id == ho.term_id && rb.at(hi)!.distance == ho.distance
+					}
+					ro.destroy()
+					rt.destroy()
+					rq.destroy()
+					rd.destroy()
+					rb.destroy()
+				}
+			}
+		}
+		// Evict everything and verify memory accounting returns cleanly to 0 across all 5 indices.
+		for id in 1 .. 25 {
+			_ = oracle.remove(TermId(id))!
+			_ = tr.remove(TermId(id))!
+			_ = qg.remove(TermId(id))!
+			_ = dl.remove(TermId(id))!
+			_ = bk.remove(TermId(id))!
+		}
+		assert oracle.stats().memory_used_bytes == 0
+		assert tr.stats().memory_used_bytes == 0
+		assert qg.stats().memory_used_bytes == 0
+		assert dl.stats().memory_used_bytes == 0
+		assert bk.stats().memory_used_bytes == 0
+
+		oracle.destroy()
+		tr.destroy()
+		qg.destroy()
+		dl.destroy()
+		bk.destroy()
+	}
+}

@@ -80,8 +80,9 @@ pub fn (c RabitqConfig) validate() ! {
 	if c.zero_norm == .max_distance && c.metric != .cosine {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'zero_norm max_distance is valid only for cosine metric')
 	}
-	if c.dim < 1 || c.max_vectors < 1 || u64(c.max_vectors) > u64(max_u32)
-		|| c.max_containers < 1 || c.max_containers > 65536 || c.memory_budget_bytes == 0 {
+	if c.dim < 1 || u64(c.dim) > u64(max_u32) || c.max_vectors < 1
+		|| u64(c.max_vectors) > u64(max_u32) || c.max_containers < 1 || c.max_containers > 65536
+		|| c.memory_budget_bytes == 0 {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'rabitq bounds out of range')
 	}
 	d_pad := rabitq_padded_dim(c.dim)!
@@ -252,7 +253,7 @@ fn new_rabitq_state(cfg RabitqConfig) !&RabitqState {
 	metric.validate() or { return map_pq_vec_err(err) }
 
 	mut signs := rabitq_generate_signs(cfg.seed, cfg.rng_algo, d_pad)!
-	max_pow2 := next_pq_pow2_at_least_4(cfg.max_vectors * 2)
+	max_pow2 := next_pq_pow2_doubled(cfg.max_vectors)
 	init_pow2 := if max_pow2 < 16 { max_pow2 } else { 16 }
 	mut id_to_slot := hash.new_hash_map[u64, int](hash.HashMapConfig{
 		initial_cap:  init_pow2
@@ -565,13 +566,9 @@ fn (st &RabitqState) quantize_prepared_into(x_prep []f64, mut res_buf []f64, mut
 	if !math.is_finite(r2) {
 		return errors.new_literal(err_nan_or_inf, .invalid_input, 'rabitq residual squared norm overflows finite f64')
 	}
-	// Normalize to a unit vector BEFORE FWHT so extreme finite magnitudes (1e200 / 1e-200) never overflow/underflow.
-	for i in 0 .. dim {
-		res_buf[i] /= r_x
-		if !math.is_finite(res_buf[i]) {
-			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite normalized rabitq residual')
-		}
-	}
+	// Normalize to a unit vector BEFORE FWHT (overlap- and subnormal-safe via vector.normalize_into)
+	// so extreme finite magnitudes (1e-200, 5e-324) preserve directional codes for dot_product.
+	_ = vector.normalize_into(res_buf, mut res_buf, .reject) or { return map_pq_vec_err(err) }
 	fwht_rotate_into(res_buf, dim, d_pad, st.inv_sqrt_d, st.signs, mut rot_buf)
 	mut sum_abs := 0.0
 	mut pop_b := 0
@@ -593,6 +590,12 @@ fn (st &RabitqState) quantize_prepared_into(x_prep []f64, mut res_buf []f64, mut
 	scale := (r_x / safe_align) * st.inv_sqrt_d
 	if !math.is_finite(scale) || scale < 0.0 {
 		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite rabitq scale factor')
+	}
+	if scale == 0.0 {
+		for w in 0 .. nw {
+			out_words[w] = 0
+		}
+		return 0.0, 0.0, f64(-d_pad), 1.0
 	}
 	signed_pop := f64(2 * pop_b - d_pad)
 	return r2, scale, signed_pop, safe_align
@@ -1303,11 +1306,24 @@ pub fn (r &RabitqIndex) estimate_distance_for_id(query []f64, id vector.VectorId
 			q_in[j] = q_prep[j]
 			c_dot_q += st.centroid[j] * q_prep[j]
 		}
+		if !math.is_finite(c_dot_q) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite rabitq query dot product')
+		}
 	} else {
 		for j in 0 .. dim {
 			diff := q_prep[j] - st.centroid[j]
+			if !math.is_finite(diff) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite rabitq query residual')
+			}
 			q_in[j] = diff
-			r_q2 += diff * diff
+		}
+		r_q := numeric.norm_l2(q_in, .reject) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite rabitq query norm')
+		}
+		r_q2 = r_q * r_q
+		if !math.is_finite(r_q2) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite rabitq query squared norm')
 		}
 	}
 	fwht_rotate_into(q_in, dim, d_pad, st.inv_sqrt_d, st.signs, mut q_rot)
@@ -1316,35 +1332,47 @@ pub fn (r &RabitqIndex) estimate_distance_for_id(query []f64, id vector.VectorId
 	base_w := slot * st.n_words
 	mut signed_sum := 0.0
 	for j in 0 .. d_pad {
+		qv := q_rot[j]
+		if !math.is_finite(qv) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite rotated rabitq query')
+		}
 		bit := (st.codes[base_w + (j >> 6)] >> u64(j & 63)) & u64(1)
 		if bit == 1 {
-			signed_sum += q_rot[j]
+			signed_sum += qv
 		} else {
-			signed_sum -= q_rot[j]
+			signed_sum -= qv
 		}
 	}
 	est_dot := st.slot_scale[slot] * signed_sum
+	if !math.is_finite(est_dot) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite estimated rabitq dot product')
+	}
+	mut dist := 0.0
 	match st.cfg.metric {
 		.dot_product {
-			return -(est_dot + c_dot_q)
+			dist = -(est_dot + c_dot_q)
 		}
 		.l2_squared {
 			d2 := st.slot_r2[slot] + r_q2 - 2.0 * est_dot
-			return if d2 < 0.0 { 0.0 } else { d2 }
+			dist = if d2 < 0.0 { 0.0 } else { d2 }
 		}
 		.l2 {
 			d2 := st.slot_r2[slot] + r_q2 - 2.0 * est_dot
-			return if d2 <= 0.0 { 0.0 } else { math.sqrt(d2) }
+			dist = if d2 <= 0.0 { 0.0 } else { math.sqrt(d2) }
 		}
 		.cosine {
 			d2 := st.slot_r2[slot] + r_q2 - 2.0 * est_dot
 			cd := if d2 <= 0.0 { 0.0 } else { 0.5 * d2 }
-			return if cd > 2.0 { 2.0 } else { cd }
+			dist = if cd > 2.0 { 2.0 } else { cd }
 		}
 		.unset {
 			return errors.new_literal(err_invalid_config, .invalid_input, 'unset metric')
 		}
 	}
+	if !math.is_finite(dist) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite estimated rabitq distance')
+	}
+	return dist
 }
 
 // nearest performs RaBitQ 4-bit POPCNT approximate top-k search (with exact top-M reranking

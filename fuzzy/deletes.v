@@ -565,11 +565,14 @@ fn (mut st DeleteState) add_or_upsert_locked(term_id TermId, raw_term string, is
 	if st.base.closed {
 		return errors.new_literal(err_closed, .closed, 'delete index is closed')
 	}
+	existed := st.base.data.id_map.contains(u64(term_id))
+	if !is_upsert && existed {
+		return errors.new_literal(err_duplicate_term, .conflict, 'duplicate term_id in fuzzy index')
+	}
 	ulen := preview_analyzed_unit_len(&st.base.data, raw_term)!
 	eff_p := if ulen < st.del.prefix_length { ulen } else { st.del.prefix_length }
 	est_dels := max_deletes_per_term(eff_p, st.del.max_edit_distance)
 
-	existed := st.base.data.id_map.contains(u64(term_id))
 	old_slot := if existed { st.base.data.id_map.get(u64(term_id)) or { -1 } } else { -1 }
 	mut old_syms := []u32{}
 	unsafe { old_syms.flags.set(.noslices) }

@@ -343,8 +343,52 @@ pub fn normalize_into(src []f64, mut dst []f64, zero_norm ZeroNormPolicy) !f64 {
 		}
 		return 0.0
 	}
-	for i in 0 .. src.len {
-		dst[i] = src[i] / norm
+	// Subnormal norms (< 1e-290) lose precision on direct src[i] / norm (e.g. [5e-324, 5e-324]
+	// yields [1.0, 1.0] with norm sqrt(2)). Rescale by exact power of two 2^1024 (zero rounding)
+	// without mutating dst until s_norm is validated, handling arbitrary src/dst memory overlap.
+	src_addr := uint(src.data)
+	dst_addr := uint(dst.data)
+	copy_backward := dst_addr > src_addr && dst_addr < src_addr + uint(src.len) * sizeof(f64)
+	if norm < 1e-290 {
+		pow2_512 := math.f64_from_bits(u64(1023 + 512) << 52)
+		mut scale := 0.0
+		mut ssq := 1.0
+		for i in 0 .. src.len {
+			v := math.abs((src[i] * pow2_512) * pow2_512)
+			if v != 0.0 {
+				if scale < v {
+					r := scale / v
+					ssq = 1.0 + ssq * r * r
+					scale = v
+				} else {
+					r := v / scale
+					ssq += r * r
+				}
+			}
+		}
+		s_norm := scale * math.sqrt(ssq)
+		if !math.is_finite(s_norm) || s_norm == 0.0 {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite scaled vector norm')
+		}
+		if copy_backward {
+			for i := src.len - 1; i >= 0; i-- {
+				dst[i] = ((src[i] * pow2_512) * pow2_512) / s_norm
+			}
+		} else {
+			for i in 0 .. src.len {
+				dst[i] = ((src[i] * pow2_512) * pow2_512) / s_norm
+			}
+		}
+		return norm
+	}
+	if copy_backward {
+		for i := src.len - 1; i >= 0; i-- {
+			dst[i] = src[i] / norm
+		}
+	} else {
+		for i in 0 .. src.len {
+			dst[i] = src[i] / norm
+		}
 	}
 	return norm
 }
@@ -661,8 +705,8 @@ pub fn (c FlatConfig) validate() ! {
 	if c.zero_norm == .max_distance && c.metric != .cosine {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'zero_norm max_distance is valid only for cosine metric')
 	}
-	if c.dim < 1 || c.max_vectors < 1 || c.max_containers < 1 || c.max_containers > 65536
-		|| c.memory_budget_bytes == 0 {
+	if c.dim < 1 || u64(c.dim) > u64(max_u32) || c.max_vectors < 1 || c.max_containers < 1
+		|| c.max_containers > 65536 || c.memory_budget_bytes == 0 {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'flat index bounds out of range')
 	}
 	max_elems := u64(max_int) / 8
@@ -746,9 +790,10 @@ pub fn (c HnswConfig) validate() ! {
 	if c.zero_norm == .max_distance && c.metric != .cosine {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'zero_norm max_distance is valid only for cosine metric')
 	}
-	if c.dim < 1 || c.m < 2 || c.ef_construction < c.m || c.max_levels < 1 || c.max_levels > 32
-		|| c.max_vectors < 1 || c.max_slots < c.max_vectors || c.max_containers < 1
-		|| c.max_containers > 65536 || c.memory_budget_bytes == 0 {
+	if c.dim < 1 || u64(c.dim) > u64(max_u32) || c.m < 2 || c.ef_construction < c.m
+		|| c.max_levels < 1 || c.max_levels > 32 || c.max_vectors < 1
+		|| c.max_slots < c.max_vectors || c.max_containers < 1 || c.max_containers > 65536
+		|| c.memory_budget_bytes == 0 {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'hnsw bounds out of range')
 	}
 	if c.max_slots > max_i32 || u64(c.m) * 2 > u64(max_i32) {
@@ -934,11 +979,35 @@ fn next_vector_index_id() u64 {
 }
 
 fn next_pow2_at_least_4(n int) int {
-	mut p := 4
-	for p < n && p < 1073741824 {
+	cap_limit := u64(1073741824)
+	target := if n <= 0 {
+		u64(4)
+	} else if u64(n) > cap_limit {
+		cap_limit
+	} else {
+		u64(n)
+	}
+	mut p := u64(4)
+	for p < target && p < cap_limit {
 		p *= 2
 	}
-	return p
+	return int(p)
+}
+
+fn next_pow2_doubled(count int) int {
+	cap_limit := u64(1073741824)
+	target := if count <= 0 {
+		u64(4)
+	} else if u64(count) >= cap_limit / u64(2) {
+		cap_limit
+	} else {
+		u64(count) * u64(2)
+	}
+	mut p := u64(4)
+	for p < target && p < cap_limit {
+		p *= 2
+	}
+	return int(p)
 }
 
 fn check_ctx(ctx &bctx.Context) ! {
@@ -970,11 +1039,17 @@ fn validate_vec(vec []f64, dim int) ! {
 	}
 }
 
-fn prepare_vec_into(src []f64, mut dst []f64, dim int, norm_pol NormalizeInputPolicy, zero_norm ZeroNormPolicy) ! {
+fn prepare_vec_into(src []f64, mut dst []f64, dim int, metric MetricKind, norm_pol NormalizeInputPolicy, zero_norm ZeroNormPolicy) ! {
 	validate_vec(src, dim)!
 	if norm_pol == .l2_normalize {
 		_ = normalize_into(src, mut dst, zero_norm)!
 		return
+	}
+	if metric == .cosine && zero_norm == .reject {
+		na := numeric.norm_l2(src, .reject) or { return map_numeric_err(err) }
+		if na == 0.0 {
+			return errors.new_literal(err_zero_norm, .invalid_input, 'zero-norm vector in cosine metric')
+		}
 	}
 	for i in 0 .. dim {
 		dst[i] = src[i]

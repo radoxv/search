@@ -16,8 +16,9 @@
    `term_query`, `phrase_query` (strictly requiring `.with_positions` and
    respecting stopword position gaps), `tag_query`, `and_query` (Roaring
    intersection), `or_query` (Roaring union), and `not_query` (Roaring set
-   difference `lhs AND NOT rhs`). Enforces `max_query_nodes` and
-   `max_query_depth`.
+   difference `lhs AND NOT rhs`). Enforces `query_limits` (`max_nodes`,
+   `max_depth`, and `max_text_bytes`; `max_text_bytes` also bounds raw query
+   length on `search_text` and `search_text_filtered`).
 3. **Deterministic Okapi BM25 (`Ranker`, `Bm25Params`):** explicit `k1 >= 0`,
    `0 <= b <= 1`, explicit `IdfMode` (`.lucene_non_negative` or
    `.robertson_classic`), and explicit `TieBreakPolicy` (`.doc_id_asc` or

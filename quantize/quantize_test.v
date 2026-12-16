@@ -1260,3 +1260,232 @@ fn test_rabitq_extreme_magnitudes_metrics_upsert_and_semantic_srbq_tamper() ! {
 	rl2.destroy()
 	rb_l2.destroy()
 }
+
+fn test_hardening_rabitq_tiny_srbq_roundtrip_estimate_overflow_and_norm_check() ! {
+	bg := bctx.background()
+	// 1. Subnormal/1e-200 residual whose r2 = r_x*r_x underflows to 0.0 must round-trip through SRBQ!
+	cfg_tiny := make_rabitq_cfg(4, .none_rerank, 65536)
+	mut rb_tiny := new_rabitq_index(cfg_tiny)!
+	zero4 := [0.0, 0.0, 0.0, 0.0]
+	tiny4 := [1e-200, 0.0, 0.0, 0.0]
+	huge4 := [1e200, 0.0, 0.0, 0.0]
+	one4 := [1.0, 0.0, 0.0, 0.0]
+	defer {
+		unsafe {
+			zero4.free()
+			tiny4.free()
+			huge4.free()
+			one4.free()
+		}
+	}
+	_ = rb_tiny.train(&bg, zero4)!
+	rb_tiny.add(1, tiny4)!
+	raw_tiny := rb_tiny.encode_bytes()!
+	defer {
+		unsafe { raw_tiny.free() }
+	}
+	mut rb_tiny_dec := decode_rabitq_bytes(raw_tiny, cfg_tiny)!
+	assert rb_tiny_dec.len() == 1 && rb_tiny_dec.contains(1)
+	mut rt_res := rb_tiny_dec.nearest(&bg, tiny4, 1, RabitqSearchOptions{ rerank_k: 0 })!
+	assert rt_res.len() == 1 && rt_res.at(0)!.id == 1 && math.is_finite(rt_res.at(0)!.distance)
+	rt_res.destroy()
+	rb_tiny_dec.destroy()
+	rb_tiny.destroy()
+
+	// 2. estimate_distance_for_id must reject 1e200 overflow with err_nan_or_inf (never return +Inf/NaN).
+	mut rb_est := new_rabitq_index(cfg_tiny)!
+	_ = rb_est.train(&bg, zero4)!
+	rb_est.add(1, one4)!
+	if _ := rb_est.estimate_distance_for_id(huge4, 1) {
+		rb_est.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_nan_or_inf)
+	}
+	rb_est.destroy()
+
+	// 3. decode_rabitq_bytes must reject non-unit exact_rerank raw vector under .l2_normalize!
+	cos_cfg := RabitqConfig{
+		...cfg_tiny
+		metric:    .cosine
+		normalize: .l2_normalize
+		zero_norm: .reject
+		rerank:    .exact_rerank
+	}
+	mut rb_cos := new_rabitq_index(cos_cfg)!
+	_ = rb_cos.train(&bg, one4)!
+	rb_cos.add(1, one4)!
+	raw_cos := rb_cos.encode_bytes()!
+	rb_cos.destroy()
+	defer {
+		unsafe { raw_cos.free() }
+	}
+	lim := pq_codec_limits(u64(raw_cos.len))
+	fr, _ := codec.decode_frame(raw_cos, .crc32c, lim)!
+	mut bad_norm := []u8{len: fr.payload.len, cap: fr.payload.len}
+	defer {
+		unsafe { bad_norm.free() }
+	}
+	for i in 0 .. fr.payload.len {
+		bad_norm[i] = fr.payload[i]
+	}
+	// Header(54) + centroid(4*8=32) + id(4)+zn(1)+code(8)+r2(8)+scale(8)+sp(8) = 123 -> raw_vectors[0].
+	put_u64_le(mut bad_norm, 123, math.f64_bits(5.0))
+	reframed_norm := wrap_pq_frame(bad_norm)!
+	defer {
+		unsafe { reframed_norm.free() }
+	}
+	if mut dec_bad := decode_rabitq_bytes(reframed_norm, cos_cfg) {
+		dec_bad.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_corrupt)
+	}
+
+	// 4. QuantizedIndex.search_adc must reject extreme finite query causing +Inf/NaN in LUT/ADC.
+	pq_cfg := PqConfig{
+		dim:                    2
+		subspaces:              2
+		centroids_per_subspace: 2
+		kmeans_iters:           4
+		metric:                 .dot_product
+		fp_mode:                .strict
+		normalize:              .raw
+		zero_norm:              .reject
+		tie_break:              .id_asc
+		max_vectors:            8
+		max_containers:         4
+		memory_budget_bytes:    65536
+		seed:                   random.seed_from_u64(7)
+		rng_algo:               .pcg32_v1
+		checksum:               .crc32c
+	}
+	mut pq := new_quantized_index(pq_cfg)!
+	defer {
+		pq.destroy()
+	}
+	pq_s := [1e200, 1e200, 1.0, 1.0]
+	pq_v := [1e200, 1e200]
+	pq_q := [1e200, -1e200]
+	defer {
+		unsafe {
+			pq_s.free()
+			pq_v.free()
+			pq_q.free()
+		}
+	}
+	_ = pq.train(&bg, pq_s)!
+	pq.add(1, pq_v)!
+	if mut r_bad := pq.nearest(&bg, pq_q, 1) {
+		r_bad.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_nan_or_inf)
+	}
+	// 5. Empty filter short-circuit on QuantizedIndex.nearest_filtered.
+	mut empty_bm := bitset.new_bitmap(bitset.BitmapConfig{ max_containers: 4 })!
+	defer {
+		empty_bm.destroy()
+	}
+	mut r_ef := pq.nearest_filtered(&bg, pq_v, 1, &empty_bm)!
+	assert r_ef.len() == 0 && r_ef.visited_nodes() == 0 && r_ef.plan_used() == .quantized_approx
+	r_ef.destroy()
+
+	// 6. M2 regression: subnormal [5e-324, 5e-324, 0, 0] under .l2_normalize + .exact_rerank
+	//    must normalize to exact unit norm and round-trip cleanly through SRBQ!
+	sub4 := [math.f64_from_bits(1), math.f64_from_bits(1), 0.0, 0.0]
+	defer {
+		unsafe { sub4.free() }
+	}
+	mut rb_sub := new_rabitq_index(cos_cfg)!
+	_ = rb_sub.train(&bg, one4)!
+	rb_sub.add(1, sub4)!
+	raw_sub := rb_sub.encode_bytes()!
+	rb_sub.destroy()
+	defer {
+		unsafe { raw_sub.free() }
+	}
+	mut rb_sub2 := decode_rabitq_bytes(raw_sub, cos_cfg)!
+	assert rb_sub2.len() == 1 && rb_sub2.contains(1)
+	rb_sub2.destroy()
+
+	// 7. M2 regression: RaBitQ .dot_product preserves directional sign/magnitude for 1e-200
+	//    residuals (whose r2 underflows to 0) both before and after SRBQ round-trip!
+	dot_tiny_cfg := RabitqConfig{
+		...cfg_tiny
+		metric: .dot_product
+		rerank: .none_rerank
+	}
+	mut rb_dt := new_rabitq_index(dot_tiny_cfg)!
+	neg_tiny4 := [-1e-200, 0.0, 0.0, 0.0]
+	defer {
+		unsafe { neg_tiny4.free() }
+	}
+	_ = rb_dt.train(&bg, zero4)!
+	rb_dt.add(1, tiny4)!
+	rb_dt.add(2, neg_tiny4)!
+	d_pos := rb_dt.estimate_distance_for_id(huge4, 1)!
+	d_neg := rb_dt.estimate_distance_for_id(huge4, 2)!
+	assert d_pos < -0.5 && d_neg > 0.5
+	raw_dt := rb_dt.encode_bytes()!
+	rb_dt.destroy()
+	defer {
+		unsafe { raw_dt.free() }
+	}
+	mut rb_dt2 := decode_rabitq_bytes(raw_dt, dot_tiny_cfg)!
+	d_pos2 := rb_dt2.estimate_distance_for_id(huge4, 1)!
+	d_neg2 := rb_dt2.estimate_distance_for_id(huge4, 2)!
+	assert math.f64_bits(d_pos2) == math.f64_bits(d_pos)
+	assert math.f64_bits(d_neg2) == math.f64_bits(d_neg)
+	mut r_dt := rb_dt2.nearest(&bg, huge4, 2, RabitqSearchOptions{ rerank_k: 0 })!
+	assert r_dt.len() == 2 && r_dt.at(0)!.id == 1 && r_dt.at(1)!.id == 2
+	r_dt.destroy()
+	rb_dt2.destroy()
+
+	// 8. M6 regression: PQ dim=1, subspaces=1, max_vectors=max_int must not overflow id_to_slot sizing.
+	pq_big_cfg := PqConfig{
+		...pq_cfg
+		dim:         1
+		subspaces:   1
+		max_vectors: max_int
+	}
+	mut pq_big := new_quantized_index(pq_big_cfg)!
+	pq_big_s := [0.0, 1.0]
+	pq_big_v := [1.0]
+	defer {
+		unsafe {
+			pq_big_s.free()
+			pq_big_v.free()
+		}
+	}
+	_ = pq_big.train(&bg, pq_big_s)!
+	for id in u32(1) .. u32(11) {
+		pq_big.add(vector.VectorId(id), pq_big_v)!
+	}
+	assert pq_big.len() == 10
+	pq_big.destroy()
+
+	// 9. N7 regression: PQ ADC accumulation overflow (finite LUT entries summing to +Inf).
+	mut pq_acc := new_quantized_index(pq_cfg)!
+	defer {
+		pq_acc.destroy()
+	}
+	pq_acc_s := [1.0, 1.0, 0.0, 0.0]
+	pq_acc_v := [1.0, 1.0]
+	pq_acc_q := [1e308, 1e308]
+	defer {
+		unsafe {
+			pq_acc_s.free()
+			pq_acc_v.free()
+			pq_acc_q.free()
+		}
+	}
+	_ = pq_acc.train(&bg, pq_acc_s)!
+	pq_acc.add(1, pq_acc_v)!
+	if mut r_ov := pq_acc.nearest(&bg, pq_acc_q, 1) {
+		r_ov.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_nan_or_inf)
+	}
+}

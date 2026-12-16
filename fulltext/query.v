@@ -61,22 +61,25 @@ fn combine_queries(q &Query, other &Query, kind QueryKind, limits QueryLimits) !
 	if l_nodes <= 0 || r_nodes <= 0 {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'query has no AST nodes')
 	}
-	new_nodes_cnt := l_nodes + r_nodes + 1
-	if new_nodes_cnt > limits.max_nodes {
+	max_n := u64(limits.max_nodes)
+	if u64(l_nodes) >= max_n || u64(r_nodes) > max_n - u64(l_nodes) - u64(1) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'query node count exceeds max_nodes')
 	}
+	new_nodes_cnt := l_nodes + r_nodes + 1
 	ld := q.depth()
 	rd := other.depth()
-	new_depth := (if ld > rd { ld } else { rd }) + 1
-	if new_depth > limits.max_depth {
+	max_d := if ld > rd { ld } else { rd }
+	if max_d >= limits.max_depth {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'query depth exceeds max_depth')
 	}
+	new_depth := max_d + 1
 	l_text := q.text_buf.len
 	r_text := other.text_buf.len
-	new_text_len := l_text + r_text
-	if new_text_len > limits.max_text_bytes {
+	max_t := u64(limits.max_text_bytes)
+	if u64(l_text) > max_t || u64(r_text) > max_t - u64(l_text) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'query text exceeds max_text_bytes')
 	}
+	new_text_len := l_text + r_text
 	mut nodes := []QueryNode{len: new_nodes_cnt, cap: new_nodes_cnt}
 	mut text_buf := []u8{len: new_text_len, cap: new_text_len}
 	for i in 0 .. l_text {
@@ -886,10 +889,11 @@ fn (d &FullTextData) finalize_eval_result(ctx &bctx.Context, mut er EvalResult, 
 			initialized: true
 		}
 	}
+	cap_k := if opts.top_k < n { opts.top_k } else { n }
 	cmp_fn := if d.ranker.tie_break == .doc_id_asc { worst_first_asc } else { worst_first_desc }
 	mut heap := tree.new_heap[SearchHit](tree.HeapConfig{
-		initial_cap: opts.top_k
-		max_cap:     opts.top_k
+		initial_cap: cap_k
+		max_cap:     cap_k
 	}, cmp_fn)!
 	defer {
 		heap.destroy()
@@ -912,7 +916,7 @@ fn (d &FullTextData) finalize_eval_result(ctx &bctx.Context, mut er EvalResult, 
 			score:         score
 			matched_terms: er.mterms[i]
 		}
-		if heap.len() < opts.top_k {
+		if heap.len() < cap_k {
 			heap.push(hit)!
 		} else {
 			top := heap.peek() or { break }
@@ -982,6 +986,9 @@ fn (d &FullTextData) search_text_impl(ctx &bctx.Context, raw_query string, mode 
 		return errors.new_literal(err_invalid_query, .invalid_input, 'multi_term mode is unset')
 	}
 	opts.validate()!
+	if raw_query.len > d.query_limits.max_text_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'query text exceeds index query_limits')
+	}
 	validate_utf8_str(raw_query)!
 	if use_filter && (allow_ids == unsafe { nil } || !allow_ids.is_valid()) {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'allow_ids bitmap is uninitialized')

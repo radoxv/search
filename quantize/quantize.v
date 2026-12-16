@@ -79,7 +79,7 @@ pub fn (c PqConfig) validate() ! {
 	if c.zero_norm == .max_distance && c.metric != .cosine {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'zero_norm max_distance is valid only for cosine metric')
 	}
-	if c.dim < 1 || c.subspaces < 1 || c.dim % c.subspaces != 0
+	if c.dim < 1 || u64(c.dim) > u64(max_u32) || c.subspaces < 1 || c.dim % c.subspaces != 0
 		|| c.centroids_per_subspace < 2 || c.centroids_per_subspace > 256
 		|| c.kmeans_iters < 1 || c.max_vectors < 1 || c.max_containers < 1
 		|| c.max_containers > 65536 || c.memory_budget_bytes == 0 {
@@ -154,11 +154,35 @@ fn pq_entry_bytes(subspaces int) u64 {
 }
 
 fn next_pq_pow2_at_least_4(n int) int {
-	mut p := 4
-	for p < n && p < 1073741824 {
+	cap_limit := u64(1073741824)
+	target := if n <= 0 {
+		u64(4)
+	} else if u64(n) > cap_limit {
+		cap_limit
+	} else {
+		u64(n)
+	}
+	mut p := u64(4)
+	for p < target && p < cap_limit {
 		p *= 2
 	}
-	return p
+	return int(p)
+}
+
+fn next_pq_pow2_doubled(count int) int {
+	cap_limit := u64(1073741824)
+	target := if count <= 0 {
+		u64(4)
+	} else if u64(count) >= cap_limit / u64(2) {
+		cap_limit
+	} else {
+		u64(count) * u64(2)
+	}
+	mut p := u64(4)
+	for p < target && p < cap_limit {
+		p *= 2
+	}
+	return int(p)
 }
 
 fn alloc_pq_budget(limit_bytes u64) !resources.Budget {
@@ -283,7 +307,7 @@ fn prepare_pq_vec_into(src []f64, mut dst []f64, dim int, norm_pol vector.Normal
 
 fn new_quantized_state(cfg PqConfig) !&QuantizedState {
 	cfg.validate()!
-	max_pow2 := next_pq_pow2_at_least_4(cfg.max_vectors * 2)
+	max_pow2 := next_pq_pow2_doubled(cfg.max_vectors)
 	init_pow2 := if max_pow2 < 16 { max_pow2 } else { 16 }
 	mut id_to_slot := hash.new_hash_map[u64, int](hash.HashMapConfig{
 		initial_cap:  init_pow2
@@ -1216,7 +1240,7 @@ fn (q &QuantizedIndex) search_adc(ctx &bctx.Context, query []f64, k int, use_fil
 	query_is_zero := prepare_pq_vec_into(query, mut q_norm, st.cfg.dim, st.cfg.normalize,
 		st.cfg.zero_norm)! != 0
 
-	if st.live_count == 0 {
+	if st.live_count == 0 || (use_filter && allow_ids.cardinality() == 0) {
 		empty := []vector.Neighbor{}
 		return vector.new_search_result_with_plan(empty, 0, .quantized_approx) or {
 			return map_pq_vec_err(err)
@@ -1248,6 +1272,9 @@ fn (q &QuantizedIndex) search_adc(ctx &bctx.Context, query []f64, k int, use_fil
 					acc += d * d
 				}
 			}
+			if !math.is_finite(acc) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite pq adc lookup entry')
+			}
 			lut[lut_s_off + c] = acc
 		}
 	}
@@ -1263,6 +1290,9 @@ fn (q &QuantizedIndex) search_adc(ctx &bctx.Context, query []f64, k int, use_fil
 
 	mut visited := 0
 	for slot in 0 .. st.live_count {
+		if (slot & 1023) == 1023 {
+			check_pq_ctx(ctx)!
+		}
 		vid := st.slot_ids[slot]
 		if use_filter && !allow_ids.contains(u32(vid)) {
 			continue
@@ -1277,6 +1307,9 @@ fn (q &QuantizedIndex) search_adc(ctx &bctx.Context, query []f64, k int, use_fil
 			mut acc := 0.0
 			for s in 0 .. subspaces {
 				acc += lut[s * k_sub + int(st.codes[base + s])]
+			}
+			if !math.is_finite(acc) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite pq adc distance')
 			}
 			match st.cfg.metric {
 				.l2_squared {

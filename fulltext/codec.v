@@ -445,8 +445,8 @@ pub fn decode_bytes_with_profile(raw []u8, cfg IndexConfig, profile ctext.Unicod
 	doc_count_u32 := meta.doc_count
 	term_count_u32 := meta.term_count
 	tag_count_u32 := meta.tag_count
-	if doc_count_u32 > u32(cfg.max_docs) || term_count_u32 > u32(cfg.max_terms)
-		|| tag_count_u32 > u32(cfg.max_tags) {
+	if u64(doc_count_u32) > u64(cfg.max_docs) || u64(term_count_u32) > u64(cfg.max_terms)
+		|| u64(tag_count_u32) > u64(cfg.max_tags) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'SFTS counts exceed configured IndexConfig bounds')
 	}
 	doc_count := int(doc_count_u32)
@@ -539,7 +539,7 @@ pub fn decode_bytes_with_profile(raw []u8, cfg IndexConfig, profile ctext.Unicod
 		}
 		tlen := int(read_u32_le(payload, pos))
 		pos += 4
-		if tlen <= 0 || payload.len - pos < tlen + 4 {
+		if tlen <= 0 || u64(payload.len - pos) < u64(tlen) + u64(4) {
 			return errors.new_literal(err_corrupt, .corrupt, 'SFTS term bytes truncated or empty')
 		}
 		mut tbytes := []u8{len: tlen, cap: tlen}
@@ -673,7 +673,7 @@ pub fn decode_bytes_with_profile(raw []u8, cfg IndexConfig, profile ctext.Unicod
 		}
 		tglen := int(read_u32_le(payload, pos))
 		pos += 4
-		if tglen <= 0 || payload.len - pos < tglen + 4 {
+		if tglen <= 0 || u64(payload.len - pos) < u64(tglen) + u64(4) {
 			return errors.new_literal(err_corrupt, .corrupt, 'SFTS tag bytes truncated or empty')
 		}
 		mut tgbytes := []u8{len: tglen, cap: tglen}

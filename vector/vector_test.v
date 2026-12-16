@@ -1363,3 +1363,660 @@ fn test_hnsw_adaptive_filtered_selector_plans_and_tsan() ! {
 	hnsw.destroy()
 	assert errs == 0
 }
+
+fn test_hardening_hnsw_tombstone_shns_roundtrip_and_compact() ! {
+	ctx := bctx.background()
+	// 1. All-tombstoned re-add where tombstoned slot level > new entry_slot level
+	//    must round-trip cleanly through SHNS encode_bytes/decode_hnsw_bytes.
+	mut found_higher_tomb := false
+	v1 := [1.0, 0.0]
+	v2 := [0.0, 1.0]
+	defer {
+		unsafe {
+			v1.free()
+			v2.free()
+		}
+	}
+	for s in u64(1) .. u64(64) {
+		cfg_t := HnswConfig{
+			...make_hnsw_cfg(2, .l2, 262144)
+			m:          2
+			max_levels: 8
+			seed:       random.seed_from_u64(s)
+		}
+		mut h := new_hnsw_index(cfg_t)!
+		h.add(1, v1)!
+		lvl0 := h.stats().max_level
+		if lvl0 >= 1 {
+			_ = h.remove(1)!
+			h.add(2, v2)!
+			if h.stats().max_level < lvl0 {
+				found_higher_tomb = true
+				raw := h.encode_bytes()!
+				if mut h2 := decode_hnsw_bytes(raw, cfg_t) {
+					unsafe { raw.free() }
+					assert h2.len() == 1 && h2.contains(2) && !h2.contains(1)
+					assert h2.tombstone_count() == 1
+					mut res := h2.nearest(&ctx, v2, 1, HnswSearchOptions{ ef_search: 4 })!
+					assert res.len() == 1 && res.at(0)!.id == 2
+					res.destroy()
+					h2.destroy()
+					h.destroy()
+					break
+				} else {
+					errors.destroy_error(err)
+					unsafe { raw.free() }
+					h.destroy()
+					assert false
+				}
+			}
+		}
+		h.destroy()
+	}
+	assert found_higher_tomb
+
+	// 2. Heavy 80% tombstoning across all 3 filter plans + dense allow_ids fallback +
+	//    all-tombstoned compact reset.
+	mut h_tomb := new_hnsw_index(make_hnsw_cfg(2, .l2, 262144))!
+	mut flat_ref := new_flat_index(make_flat_cfg(2, .l2, .id_asc, 65536))!
+	mut pt := [0.0, 0.0]
+	defer {
+		unsafe { pt.free() }
+	}
+	for i in 1 .. 41 {
+		pt[0] = f64(i) * 0.25
+		pt[1] = f64((i * 7) % 13) * 0.5
+		h_tomb.add(VectorId(i), pt)!
+		flat_ref.add(VectorId(i), pt)!
+	}
+	for i in 1 .. 33 {
+		_ = h_tomb.remove(VectorId(i))!
+		_ = flat_ref.remove(VectorId(i))!
+	}
+	assert h_tomb.len() == 8 && h_tomb.tombstone_count() == 32
+	mut dense_allow := bitset.new_bitmap(bitset.BitmapConfig{ max_containers: 4 })!
+	for id in 33 .. 600 {
+		vec_test_bm_add(mut dense_allow, u32(id))
+	}
+	mut ex_f := flat_ref.nearest_filtered(&ctx, v1, 5, &dense_allow)!
+	mut h_ex := h_tomb.nearest_filtered(&ctx, v1, 5, &dense_allow, HnswSearchOptions{
+		ef_search:   8
+		filter_plan: .force_exact
+	})!
+	mut h_ad := h_tomb.nearest_filtered(&ctx, v1, 5, &dense_allow, HnswSearchOptions{
+		ef_search:   8
+		filter_plan: .adaptive
+	})!
+	// Force dense-filter fallback (allow_card=564 > total_slots=40, only 4 live IDs allowed < k=8).
+	mut dense_fb_allow := bitset.new_bitmap(bitset.BitmapConfig{ max_containers: 4 })!
+	for id in 37 .. 600 {
+		vec_test_bm_add(mut dense_fb_allow, u32(id))
+	}
+	mut ex_fb := flat_ref.nearest_filtered(&ctx, v1, 8, &dense_fb_allow)!
+	mut h_fh := h_tomb.nearest_filtered(&ctx, v1, 8, &dense_fb_allow, HnswSearchOptions{
+		ef_search:   8
+		filter_plan: .force_hnsw
+	})!
+	assert h_ex.plan_used() == .exact_flat && h_ex.len() == ex_f.len()
+	assert h_ad.len() == ex_f.len()
+	assert h_fh.plan_used() == .hnsw_with_fallback && h_fh.len() == ex_fb.len() && h_fh.len() == 4
+	for i in 0 .. ex_f.len() {
+		assert h_ex.at(i)!.id == ex_f.at(i)!.id
+		assert math.f64_bits(h_ex.at(i)!.distance) == math.f64_bits(ex_f.at(i)!.distance)
+	}
+	for i in 0 .. ex_fb.len() {
+		assert h_fh.at(i)!.id == ex_fb.at(i)!.id
+		assert math.f64_bits(h_fh.at(i)!.distance) == math.f64_bits(ex_fb.at(i)!.distance)
+	}
+	ex_f.destroy()
+	ex_fb.destroy()
+	h_ex.destroy()
+	h_ad.destroy()
+	h_fh.destroy()
+	dense_fb_allow.destroy()
+	dense_allow.destroy()
+	flat_ref.destroy()
+
+	for i in 33 .. 41 {
+		_ = h_tomb.remove(VectorId(i))!
+	}
+	assert h_tomb.len() == 0 && h_tomb.tombstone_count() == 40
+	mut r_empty := h_tomb.nearest(&ctx, v1, 3, HnswSearchOptions{ ef_search: 4 })!
+	assert r_empty.len() == 0 && r_empty.plan_used() == .exact_flat
+	r_empty.destroy()
+	reclaimed := h_tomb.compact(&ctx)!
+	assert reclaimed == 40
+	st_after := h_tomb.stats()
+	assert st_after.live_count == 0 && st_after.tombstone_count == 0
+	assert st_after.total_slots == 0 && st_after.max_level == -1
+	assert st_after.memory_used_bytes == 0
+	h_tomb.destroy()
+}
+
+fn test_hardening_hnsw_zero_norm_huge_k_and_truncated_shns() ! {
+	ctx := bctx.background()
+	v1 := [1.0, 0.0]
+	v2 := [0.0, 1.0]
+	z2 := [0.0, 0.0]
+	defer {
+		unsafe {
+			v1.free()
+			v2.free()
+			z2.free()
+		}
+	}
+
+	// 1. Cosine + raw + zero_norm=.reject must reject zero-norm on add(), empty index, empty filter, and disjoint filter.
+	cos_cfg := HnswConfig{
+		...make_hnsw_cfg(2, .cosine, 262144)
+		normalize: .raw
+		zero_norm: .reject
+	}
+	mut h_cos := new_hnsw_index(cos_cfg)!
+	if _ := h_cos.add(1, z2) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_zero_norm
+		errors.destroy_error(err)
+	}
+	assert h_cos.len() == 0
+	if mut bad := h_cos.nearest(&ctx, z2, 1, HnswSearchOptions{ ef_search: 4 }) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_zero_norm
+		errors.destroy_error(err)
+	}
+	mut empty_bm := bitset.new_bitmap(bitset.BitmapConfig{ max_containers: 4 })!
+	if mut bad := h_cos.nearest_filtered(&ctx, z2, 1, &empty_bm, HnswSearchOptions{
+		ef_search:   4
+		filter_plan: .adaptive
+	}) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_zero_norm
+		errors.destroy_error(err)
+	}
+	empty_bm.destroy()
+	h_cos.add(1, v1)!
+	mut disjoint_bm := bitset.new_bitmap(bitset.BitmapConfig{ max_containers: 4 })!
+	vec_test_bm_add(mut disjoint_bm, 999)
+	if mut bad := h_cos.nearest_filtered(&ctx, z2, 1, &disjoint_bm, HnswSearchOptions{
+		ef_search:   4
+		filter_plan: .force_exact
+	}) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_zero_norm
+		errors.destroy_error(err)
+	}
+	disjoint_bm.destroy()
+	h_cos.destroy()
+
+	// FlatIndex raw cosine + .reject must also reject zero-norm add() and SVFL decode.
+	flat_cos_cfg := FlatConfig{
+		...make_flat_cfg(2, .cosine, .id_asc, 65536)
+		normalize: .raw
+		zero_norm: .reject
+	}
+	mut f_cos := new_flat_index(flat_cos_cfg)!
+	if _ := f_cos.add(1, z2) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_zero_norm
+		errors.destroy_error(err)
+	}
+	assert f_cos.len() == 0
+	f_cos.destroy()
+
+	// 2. Huge k / ef_search on a tiny HnswIndex must cap internal allocations by live/total slots.
+	mut h_bigk := new_hnsw_index(make_hnsw_cfg(2, .l2, 262144))!
+	h_bigk.add(1, v1)!
+	h_bigk.add(2, v2)!
+	mut r_bk := h_bigk.nearest(&ctx, v1, max_int, HnswSearchOptions{ ef_search: max_int })!
+	assert r_bk.len() == 2 && r_bk.at(0)!.id == 1
+	r_bk.destroy()
+	mut allow1 := bitset.new_bitmap(bitset.BitmapConfig{ max_containers: 4 })!
+	vec_test_bm_add(mut allow1, 1)
+	mut r_bk_ex := h_bigk.nearest_filtered(&ctx, v1, max_int, &allow1, HnswSearchOptions{
+		ef_search:   max_int
+		filter_plan: .force_exact
+	})!
+	assert r_bk_ex.len() == 1 && r_bk_ex.at(0)!.id == 1
+	r_bk_ex.destroy()
+	mut r_bk_fb := h_bigk.nearest_filtered(&ctx, v1, max_int, &allow1, HnswSearchOptions{
+		ef_search:   max_int
+		filter_plan: .force_hnsw
+	})!
+	assert r_bk_fb.len() == 1 && r_bk_fb.at(0)!.id == 1
+	r_bk_fb.destroy()
+	allow1.destroy()
+	h_bigk.destroy()
+
+	// 3. Truncated SHNS declaring huge total_slots must fail closed with err_corrupt without OOM.
+	cfg_huge_slots := HnswConfig{
+		...make_hnsw_cfg(2, .l2, u64(1) << 40)
+		max_vectors: 1000000
+		max_slots:   1000000
+	}
+	mut bad_hdr := []u8{len: 36, cap: 36}
+	defer {
+		unsafe { bad_hdr.free() }
+	}
+	bad_hdr[0] = hnsw_magic[0]
+	bad_hdr[1] = hnsw_magic[1]
+	bad_hdr[2] = hnsw_magic[2]
+	bad_hdr[3] = hnsw_magic[3]
+	put_u16_le(mut bad_hdr, 4, vector_format_version)
+	put_u32_le(mut bad_hdr, 6, u32(cfg_huge_slots.dim))
+	bad_hdr[10] = u8(cfg_huge_slots.metric)
+	bad_hdr[11] = u8(cfg_huge_slots.fp_mode)
+	bad_hdr[12] = u8(cfg_huge_slots.normalize)
+	bad_hdr[13] = u8(cfg_huge_slots.zero_norm)
+	bad_hdr[14] = u8(cfg_huge_slots.tie_break)
+	bad_hdr[15] = u8(cfg_huge_slots.neighbor_select)
+	put_u32_le(mut bad_hdr, 16, u32(cfg_huge_slots.m))
+	put_u32_le(mut bad_hdr, 20, u32(cfg_huge_slots.max_levels))
+	put_u32_le(mut bad_hdr, 24, u32(1000000))
+	put_i32_le(mut bad_hdr, 28, 0)
+	put_i32_le(mut bad_hdr, 32, 0)
+	bad_frame := rewrap_corrupt_payload(bad_hdr)!
+	defer {
+		unsafe { bad_frame.free() }
+	}
+	if mut dec_bad := decode_hnsw_bytes(bad_frame, cfg_huge_slots) {
+		dec_bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt
+		errors.destroy_error(err)
+	}
+	// 4. Valid SHNS exceeding decoder's memory_budget_bytes fails closed with err_limit_exceeded.
+	mut h_b := new_hnsw_index(make_hnsw_cfg(2, .l2, 262144))!
+	h_b.add(1, v1)!
+	h_b.add(2, v2)!
+	raw_b := h_b.encode_bytes()!
+	h_b.destroy()
+	defer {
+		unsafe { raw_b.free() }
+	}
+	tight_b_cfg := make_hnsw_cfg(2, .l2, 64)
+	if mut dec_tight := decode_hnsw_bytes(raw_b, tight_b_cfg) {
+		dec_tight.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+}
+
+fn test_hardening_hnsw_small_m_churn_shns_and_subnormal_l2_normalize() ! {
+	// 1. M1 regression: aggressive upsert/remove churn with small m=2, max_levels=8 must preserve
+	//    SHNS entry_slot/max_level invariants across every single step (including seed 24).
+	mut rng := random.seeded(random.seed_from_u64(24), .pcg32_v1)!
+	mut pt := [0.0, 0.0]
+	defer {
+		unsafe { pt.free() }
+	}
+	for seed_i in u64(22) .. u64(27) {
+		cfg_c := HnswConfig{
+			...make_hnsw_cfg(2, .l2, 262144)
+			m:               2
+			ef_construction: 4
+			max_levels:      8
+			max_vectors:     16
+			max_slots:       256
+			seed:            random.seed_from_u64(seed_i)
+		}
+		mut hc := new_hnsw_index(cfg_c)!
+		for _ in 0 .. 120 {
+			id := VectorId(1 + int(rng.next_u64_bounded(12)!))
+			op := int(rng.next_u64_bounded(3)!)
+			if op == 0 {
+				_ = hc.remove(id)!
+			} else {
+				pt[0] = rng.uniform_f64(-10.0, 10.0)!
+				pt[1] = rng.uniform_f64(-10.0, 10.0)!
+				hc.upsert(id, pt)!
+			}
+			raw := hc.encode_bytes()!
+			if mut dec := decode_hnsw_bytes(raw, cfg_c) {
+				assert dec.len() == hc.len()
+				dec.destroy()
+				unsafe { raw.free() }
+			} else {
+				errors.destroy_error(err)
+				unsafe { raw.free() }
+				hc.destroy()
+				assert false
+			}
+		}
+		hc.destroy()
+	}
+
+	// 2. M2 regression: smallest subnormal [5e-324, 5e-324, 0, 0] must normalize to exact unit
+	//    norm (1.0) and round-trip cleanly through both FlatIndex (SVFL) and HnswIndex (SHNS).
+	sub4 := [math.f64_from_bits(1), math.f64_from_bits(1), 0.0, 0.0]
+	mut out4 := [0.0, 0.0, 0.0, 0.0]
+	defer {
+		unsafe {
+			sub4.free()
+			out4.free()
+		}
+	}
+	_ = normalize_into(sub4, mut out4, .reject)!
+	out_norm := math.sqrt(out4[0] * out4[0] + out4[1] * out4[1] + out4[2] * out4[2] +
+		out4[3] * out4[3])
+	assert math.abs(out_norm - 1.0) < 1e-12
+
+	f_cfg := FlatConfig{
+		...make_flat_cfg(4, .cosine, .id_asc, 65536)
+		normalize: .l2_normalize
+	}
+	mut fl := new_flat_index(f_cfg)!
+	fl.add(1, sub4)!
+	raw_fl := fl.encode_bytes()!
+	fl.destroy()
+	defer {
+		unsafe { raw_fl.free() }
+	}
+	mut fl2 := decode_flat_bytes(raw_fl, f_cfg)!
+	assert fl2.len() == 1 && fl2.contains(1)
+	fl2.destroy()
+
+	h_cfg := HnswConfig{
+		...make_hnsw_cfg(4, .cosine, 262144)
+		normalize: .l2_normalize
+	}
+	mut hn := new_hnsw_index(h_cfg)!
+	hn.add(1, sub4)!
+	raw_hn := hn.encode_bytes()!
+	hn.destroy()
+	defer {
+		unsafe { raw_hn.free() }
+	}
+	mut hn2 := decode_hnsw_bytes(raw_hn, h_cfg)!
+	assert hn2.len() == 1 && hn2.contains(1)
+	hn2.destroy()
+}
+
+fn test_hardening_adv_c1_m1_m3_m4_m6_n2_invariants() ! {
+	ctx := bctx.background()
+	// C1 regression: reciprocal heuristic pruning overflow (+1e154 vs -1e154) must fail
+	// atomically with zero partial graph mutation and zero leaks under -gc none.
+	c1_cfg := HnswConfig{
+		dim:                 1
+		metric:              .l2_squared
+		fp_mode:             .strict
+		normalize:           .raw
+		zero_norm:           .reject
+		tie_break:           .id_asc
+		neighbor_select:     .heuristic
+		m:                   2
+		ef_construction:     2
+		max_levels:          1
+		max_vectors:         16
+		max_slots:           16
+		max_containers:      4
+		memory_budget_bytes: 262144
+		seed:                random.seed_from_u64(1)
+		rng_algo:            .pcg32_v1
+		checksum:            .crc32c
+	}
+	// Construct valid 5-slot SHNS: slot 0=[0.0] linked to slots 1..4=[+1e154,-1e154,+1e154,-1e154].
+	// Payload: 36 + 5*(9+8) + (5 + 4*2)*4 = 36 + 85 + 52 = 173 bytes.
+	mut c1_pay := []u8{len: 173, cap: 173}
+	defer {
+		unsafe { c1_pay.free() }
+	}
+	c1_pay[0] = hnsw_magic[0]
+	c1_pay[1] = hnsw_magic[1]
+	c1_pay[2] = hnsw_magic[2]
+	c1_pay[3] = hnsw_magic[3]
+	put_u16_le(mut c1_pay, 4, vector_format_version)
+	put_u32_le(mut c1_pay, 6, 1)
+	c1_pay[10] = u8(c1_cfg.metric)
+	c1_pay[11] = u8(c1_cfg.fp_mode)
+	c1_pay[12] = u8(c1_cfg.normalize)
+	c1_pay[13] = u8(c1_cfg.zero_norm)
+	c1_pay[14] = u8(c1_cfg.tie_break)
+	c1_pay[15] = u8(c1_cfg.neighbor_select)
+	put_u32_le(mut c1_pay, 16, 2)
+	put_u32_le(mut c1_pay, 20, 1)
+	put_u32_le(mut c1_pay, 24, 5)
+	put_i32_le(mut c1_pay, 28, 0)
+	put_i32_le(mut c1_pay, 32, 0)
+	mut pos := 36
+	// Slot 0: id=1, [0.0], links=[1,2,3,4]
+	put_u32_le(mut c1_pay, pos, 1)
+	pos += 4
+	c1_pay[pos] = 0
+	pos++
+	put_i32_le(mut c1_pay, pos, 0)
+	pos += 4
+	put_u64_le(mut c1_pay, pos, math.f64_bits(0.0))
+	pos += 8
+	put_u32_le(mut c1_pay, pos, 4)
+	pos += 4
+	for nb in u32(1) .. u32(5) {
+		put_u32_le(mut c1_pay, pos, nb)
+		pos += 4
+	}
+	// Slots 1..4: id=2..5, [+1e154,-1e154,+1e154,-1e154], links=[0]
+	c1_vals := [1e154, -1e154, 1e154, -1e154]
+	defer {
+		unsafe { c1_vals.free() }
+	}
+	for si in 0 .. 4 {
+		put_u32_le(mut c1_pay, pos, u32(si + 2))
+		pos += 4
+		c1_pay[pos] = 0
+		pos++
+		put_i32_le(mut c1_pay, pos, 0)
+		pos += 4
+		put_u64_le(mut c1_pay, pos, math.f64_bits(c1_vals[si]))
+		pos += 8
+		put_u32_le(mut c1_pay, pos, 1)
+		pos += 4
+		put_u32_le(mut c1_pay, pos, 0)
+		pos += 4
+	}
+	assert pos == c1_pay.len
+	c1_frame := rewrap_corrupt_payload(c1_pay)!
+	defer {
+		unsafe { c1_frame.free() }
+	}
+	mut hc1 := decode_hnsw_bytes(c1_frame, c1_cfg)!
+	before_c1 := hc1.encode_bytes()!
+	used_c1 := hc1.stats().memory_used_bytes
+	z1 := [0.0]
+	defer {
+		unsafe {
+			before_c1.free()
+			z1.free()
+		}
+	}
+	if _ := hc1.add(6, z1) {
+		hc1.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	assert hc1.len() == 5 && hc1.stats().total_slots == 5 && !hc1.contains(6)
+	assert hc1.stats().memory_used_bytes == used_c1
+	after_c1 := hc1.encode_bytes()!
+	assert after_c1.len == before_c1.len
+	for i in 0 .. before_c1.len {
+		assert after_c1[i] == before_c1[i]
+	}
+	unsafe { after_c1.free() }
+	hc1.destroy()
+
+	// M1 regression: deterministic PCG32(2) entry promotion must connect newly inserted ID 7
+	// to promoted live entry ID 6 so unfiltered search finds BOTH ID 7 and ID 6 pre- and post-SHNS!
+	m1_cfg := HnswConfig{
+		...make_hnsw_cfg(2, .l2, 262144)
+		neighbor_select: .simple
+		tie_break:       .id_asc
+		m:               2
+		ef_construction: 4
+		max_levels:      2
+		seed:            random.seed_from_u64(2)
+	}
+	mut hm1 := new_hnsw_index(m1_cfg)!
+	v_zero := [0.0, 0.0]
+	v_one := [1.0, 0.0]
+	defer {
+		unsafe {
+			v_zero.free()
+			v_one.free()
+		}
+	}
+	for id in u32(1) .. u32(7) {
+		hm1.add(VectorId(id), v_zero)!
+	}
+	for id in u32(1) .. u32(6) {
+		_ = hm1.remove(VectorId(id))!
+	}
+	hm1.add(7, v_one)!
+	mut rm1 := hm1.nearest(&ctx, v_one, 2, HnswSearchOptions{ ef_search: 16 })!
+	assert rm1.len() == 2 && rm1.at(0)!.id == 7 && rm1.at(1)!.id == 6
+	rm1.destroy()
+	raw_m1 := hm1.encode_bytes()!
+	hm1.destroy()
+	mut hm1_dec := decode_hnsw_bytes(raw_m1, m1_cfg)!
+	unsafe { raw_m1.free() }
+	mut rm1_d := hm1_dec.nearest(&ctx, v_one, 2, HnswSearchOptions{ ef_search: 16 })!
+	assert rm1_d.len() == 2 && rm1_d.at(0)!.id == 7 && rm1_d.at(1)!.id == 6
+	rm1_d.destroy()
+	hm1_dec.destroy()
+
+	// M3 regression: normalize_into overlap safety (forward overlap, backward overlap, identical).
+	mut fwd := [1e-300, 1e-300, 99.0]
+	mut bwd := [99.0, 1e-300, 1e-300]
+	mut same := [math.f64_from_bits(1), math.f64_from_bits(1)]
+	defer {
+		unsafe {
+			fwd.free()
+			bwd.free()
+			same.free()
+		}
+	}
+	_ = normalize_into(unsafe { fwd[0..2] }, mut unsafe { fwd[1..3] }, .reject)!
+	assert math.abs(math.sqrt(fwd[1] * fwd[1] + fwd[2] * fwd[2]) - 1.0) < 1e-12
+	_ = normalize_into(unsafe { bwd[1..3] }, mut unsafe { bwd[0..2] }, .reject)!
+	assert math.abs(math.sqrt(bwd[0] * bwd[0] + bwd[1] * bwd[1]) - 1.0) < 1e-12
+	_ = normalize_into(same, mut same, .reject)!
+	assert math.abs(math.sqrt(same[0] * same[0] + same[1] * same[1]) - 1.0) < 1e-12
+
+	// M4 regression: failed HNSW add() must NOT advance st.rng!
+	m4_cfg := HnswConfig{
+		...make_hnsw_cfg(1, .l2_squared, 262144)
+		m:          2
+		max_levels: 4
+		seed:       random.seed_from_u64(1)
+	}
+	mut h4_a := new_hnsw_index(m4_cfg)!
+	mut h4_b := new_hnsw_index(m4_cfg)!
+	v_huge1 := [1e200]
+	defer {
+		unsafe { v_huge1.free() }
+	}
+	for id in u32(1) .. u32(5) {
+		h4_a.add(VectorId(id), z1)!
+		h4_b.add(VectorId(id), z1)!
+	}
+	if _ := h4_a.add(99, v_huge1) {
+		h4_a.destroy()
+		h4_b.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	for id in u32(5) .. u32(13) {
+		h4_a.add(VectorId(id), z1)!
+		h4_b.add(VectorId(id), z1)!
+	}
+	raw_4a := h4_a.encode_bytes()!
+	raw_4b := h4_b.encode_bytes()!
+	h4_a.destroy()
+	h4_b.destroy()
+	assert raw_4a.len == raw_4b.len
+	for i in 0 .. raw_4a.len {
+		assert raw_4a[i] == raw_4b[i]
+	}
+	unsafe {
+		raw_4a.free()
+		raw_4b.free()
+	}
+
+	// M6 regression: ef_construction = max_int and adaptive_exact_cutoff overflow saturation.
+	m6_cfg := HnswConfig{
+		...make_hnsw_cfg(2, .l2, 262144)
+		ef_construction: max_int
+	}
+	mut hm6 := new_hnsw_index(m6_cfg)!
+	hm6.add(1, v_zero)!
+	hm6.add(2, v_one)!
+	assert hm6.len() == 2
+	hm6.destroy()
+	assert adaptive_exact_cutoff(200, int(u64(1) << 62), 4) == 200
+
+	// N2 regression: SVFL decode max_containers breach must return vector.err_limit_exceeded (110310).
+	n2_cfg_wide := make_flat_cfg(2, .l2, .id_asc, 65536)
+	mut fn2 := new_flat_index(n2_cfg_wide)!
+	fn2.add(1, v_zero)!
+	fn2.add(65537, v_one)!
+	raw_n2 := fn2.encode_bytes()!
+	fn2.destroy()
+	defer {
+		unsafe { raw_n2.free() }
+	}
+	n2_cfg_tight := FlatConfig{
+		...n2_cfg_wide
+		max_containers: 1
+	}
+	if mut dec_n2 := decode_flat_bytes(raw_n2, n2_cfg_tight) {
+		dec_n2.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	// M1-upsert regression: outgoing old_slot during upsert must be classified alongside
+	// tombstones in stage_reciprocal_prunes so it cannot evict its own replacement new_slot!
+	m1u_cfg := HnswConfig{
+		...make_hnsw_cfg(1, .l2, 262144)
+		neighbor_select: .simple
+		tie_break:       .id_asc
+		m:               2
+		ef_construction: 4
+		max_levels:      1
+		seed:            random.seed_from_u64(1)
+	}
+	mut hm1u := new_hnsw_index(m1u_cfg)!
+	v_one1 := [1.0]
+	defer {
+		unsafe { v_one1.free() }
+	}
+	for id in u32(1) .. u32(6) {
+		hm1u.add(VectorId(id), z1)!
+	}
+	hm1u.upsert(5, v_one1)!
+	mut rm1u := hm1u.nearest(&ctx, v_one1, 5, HnswSearchOptions{ ef_search: 16 })!
+	assert rm1u.len() == 5 && rm1u.at(0)!.id == 5 && math.abs(rm1u.at(0)!.distance) < 1e-12
+	rm1u.destroy()
+	raw_m1u := hm1u.encode_bytes()!
+	hm1u.destroy()
+	mut hm1u_d := decode_hnsw_bytes(raw_m1u, m1u_cfg)!
+	unsafe { raw_m1u.free() }
+	mut rm1u_d := hm1u_d.nearest(&ctx, v_one1, 5, HnswSearchOptions{ ef_search: 16 })!
+	assert rm1u_d.len() == 5 && rm1u_d.at(0)!.id == 5 && math.abs(rm1u_d.at(0)!.distance) < 1e-12
+	rm1u_d.destroy()
+	hm1u_d.destroy()
+}
