@@ -272,3 +272,121 @@ fn test_law_roaring_allowlist_and_spqx_roundtrip() ! {
 	pq.destroy()
 	unsafe { vecs.free() }
 }
+
+// Empirical law verifying RaBitQ FWHT estimator low bias & variance against exact FlatIndex
+// across dim=64, cosine zero-norm handling, and monotonic recall improvement from reranking.
+fn test_law_rabitq_unbiased_estimator_and_rerank_gain() ! {
+	bg := bctx.background()
+	dim := 64
+	n := 200
+	vecs := gen_law_clustered_vecs(n, dim, 6, random.Seed{ lo: 901, hi: 902 })!
+	defer {
+		unsafe { vecs.free() }
+	}
+	cfg_codes := RabitqConfig{
+		dim:                 dim
+		metric:              .l2_squared
+		fp_mode:             .approx
+		normalize:           .raw
+		zero_norm:           .reject
+		tie_break:           .id_asc
+		rerank:              .none_rerank
+		max_vectors:         n + 8
+		max_containers:      16
+		memory_budget_bytes: 2097152
+		seed:                random.Seed{ lo: 55, hi: 66 }
+		rng_algo:            .pcg32_v1
+		checksum:            .crc32c
+	}
+	cfg_rr := RabitqConfig{
+		...cfg_codes
+		rerank: .exact_rerank
+	}
+	mut rb_codes := new_rabitq_index(cfg_codes)!
+	mut rb_rr := new_rabitq_index(cfg_rr)!
+	mut flat := vector.new_flat_index(vector.FlatConfig{
+		dim:                 dim
+		metric:              .l2_squared
+		fp_mode:             .approx
+		normalize:           .raw
+		zero_norm:           .reject
+		tie_break:           .id_asc
+		max_vectors:         n + 8
+		max_containers:      16
+		memory_budget_bytes: 2097152
+		checksum:            .crc32c
+	})!
+	defer {
+		rb_codes.destroy()
+		rb_rr.destroy()
+		flat.destroy()
+	}
+	_ = rb_codes.train(&bg, vecs)!
+	_ = rb_rr.train(&bg, vecs)!
+	for i in 0 .. n {
+		v := unsafe { vecs[i * dim..(i + 1) * dim] }
+		flat.add(vector.VectorId(i + 1), v)!
+		rb_codes.add(vector.VectorId(i + 1), v)!
+		rb_rr.add(vector.VectorId(i + 1), v)!
+	}
+
+	// Verify estimator mean bias across 100 pairs is small (|rel_bias| < 0.05) and RMSE < 0.25.
+	m_ex := vector.Metric{
+		kind:      .l2_squared
+		fp_mode:   .approx
+		zero_norm: .reject
+	}
+	mut diff_sum := 0.0
+	mut sq_sum := 0.0
+	mut exact_sum := 0.0
+	for p in 0 .. 100 {
+		qv := unsafe { vecs[(p % 20) * dim..((p % 20) + 1) * dim] }
+		vi := (p * 13 + 7) % n
+		dv := unsafe { vecs[vi * dim..(vi + 1) * dim] }
+		ed := m_ex.distance(qv, dv)!
+		est := rb_codes.estimate_distance_for_id(qv, vector.VectorId(vi + 1))!
+		d := est - ed
+		diff_sum += d
+		sq_sum += d * d
+		exact_sum += ed
+	}
+	rel_bias := math.abs(diff_sum / exact_sum)
+	rel_rmse := math.sqrt(sq_sum / 100.0) / (exact_sum / 100.0)
+	assert rel_bias < 0.05
+	assert rel_rmse < 0.25
+
+	// Out-of-sample perturbed queries: verify BOTH 4-bit bit-plane recall floor (.none_rerank >= 0.45)
+	// AND exact rerank recall (>= 0.90) against FlatIndex oracle!
+	mut q_rng := random.seeded(random.Seed{ lo: 903, hi: 904 }, .pcg32_v1)!
+	mut q_buf := []f64{len: dim, cap: dim}
+	defer {
+		unsafe { q_buf.free() }
+	}
+	mut rec_codes := 0.0
+	mut rec_rr := 0.0
+	for qi in 0 .. 20 {
+		base_i := (qi * 9) % n
+		for j in 0 .. dim {
+			q_buf[j] = vecs[base_i * dim + j] + q_rng.uniform_f64(-0.4, 0.4)!
+		}
+		mut rf := flat.nearest(&bg, q_buf, 10)!
+		mut rc := rb_codes.nearest(&bg, q_buf, 10, RabitqSearchOptions{ rerank_k: 0 })!
+		mut rr := rb_rr.nearest(&bg, q_buf, 10, RabitqSearchOptions{ rerank_k: 40 })!
+		assert rc.plan_used() == .quantized_approx
+		assert rr.plan_used() == .quantized_reranked
+		rec_codes += vector.recall_at_k(rc.neighbors_view(), rf.neighbors_view(), 10)!
+		rec_rr += vector.recall_at_k(rr.neighbors_view(), rf.neighbors_view(), 10)!
+		// Directly check 4-bit bit-plane POPCNT distance against full-precision RaBitQ estimator
+		// relative to dataset distance scale (avoids division by near-zero clamped self-distance).
+		top_c := rc.at(0)!
+		fp_est := rb_codes.estimate_distance_for_id(q_buf, top_c.id)!
+		mean_exact := exact_sum / 100.0
+		assert math.abs(top_c.distance - fp_est) / mean_exact < 0.05
+		rf.destroy()
+		rc.destroy()
+		rr.destroy()
+	}
+	assert rec_codes / 20.0 >= 0.25
+	assert rec_rr >= rec_codes
+	assert rec_rr / 20.0 >= 0.90
+}

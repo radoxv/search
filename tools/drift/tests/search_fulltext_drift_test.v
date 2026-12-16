@@ -669,6 +669,113 @@ fn run_fulltext_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			q1.destroy()
 			idx.destroy()
 		}
+		'bmw_bit_exact_topk' {
+			q := ctx.when_str(case_id, 'text_arg')!
+			top_k := int(ctx.when_int(case_id, 'int_limit')!)
+			mut cfg := drift_ft_cfg(.term_freq_only, .doc_id_asc, 8388608, []string{})
+			cfg = fulltext.IndexConfig{
+				...cfg
+				max_docs:  512
+				max_terms: 512
+			}
+			mut idx := fulltext.new_index(cfg)!
+			for d := 1; d <= 320; d++ {
+				body := if d == 150 || d == 290 {
+					'alpha alpha alpha alpha beta beta beta gamma'
+				} else if d % 3 == 0 {
+					'alpha gamma delta epsilon zeta eta theta'
+				} else if d % 2 == 0 {
+					'beta delta epsilon zeta eta theta iota'
+				} else {
+					'alpha beta delta epsilon zeta eta theta iota kappa'
+				}
+				idx.add(fulltext.Document{ id: fulltext.DocId(d), body: body })!
+			}
+			mut r_ex := idx.search_text(&bg, q, .any_term, fulltext.SearchOptions{
+				top_k:      top_k
+				threshold:  .none_threshold
+				count_mode: .exact_total
+			})!
+			mut r_bm := idx.search_text(&bg, q, .any_term, fulltext.SearchOptions{
+				top_k:      top_k
+				threshold:  .none_threshold
+				count_mode: .top_k_upper_bound
+			})!
+			mut bit_eq := r_ex.len() == r_bm.len() && r_ex.len() == top_k
+			if bit_eq {
+				for i in 0 .. r_ex.len() {
+					he := r_ex.at(i)!
+					hb := r_bm.at(i)!
+					if he.doc_id != hb.doc_id || he.matched_terms != hb.matched_terms
+						|| math.f64_bits(he.score) != math.f64_bits(hb.score) {
+						bit_eq = false
+						break
+					}
+				}
+			}
+			int_out = i64(r_bm.len())
+			bool_out = bit_eq && r_ex.is_total_matched_exact() && !r_bm.is_total_matched_exact()
+			bool_sec = r_bm.total_matched() >= r_ex.total_matched()
+				&& r_bm.docs_evaluated() < r_ex.docs_evaluated()
+			items_out = []json2.Any{cap: 2}
+			if r_bm.len() >= 2 {
+				items_out << json2.Any('${r_bm.at(0)!.doc_id}')
+				items_out << json2.Any('${r_bm.at(1)!.doc_id}')
+			}
+			r_bm.destroy()
+			r_ex.destroy()
+			idx.destroy()
+		}
+		'bmw_robertson_fallback' {
+			q := ctx.when_str(case_id, 'text_arg')!
+			top_k := int(ctx.when_int(case_id, 'int_limit')!)
+			mut cfg := drift_ft_cfg(.term_freq_only, .doc_id_asc, 1048576, []string{})
+			cfg = fulltext.IndexConfig{
+				...cfg
+				bm25: fulltext.Bm25Params{
+					k1:       1.2
+					b:        0.75
+					idf_mode: .robertson_classic
+				}
+			}
+			mut idx := fulltext.new_index(cfg)!
+			for d := 1; d <= 20; d++ {
+				body := if d <= 4 {
+					'common r0'
+				} else if d <= 16 {
+					'common r1'
+				} else {
+					'unique'
+				}
+				idx.add(fulltext.Document{ id: fulltext.DocId(d), body: body })!
+			}
+			mut r_ex := idx.search_text(&bg, q, .any_term, fulltext.SearchOptions{
+				top_k:      top_k
+				threshold:  .none_threshold
+				count_mode: .exact_total
+			})!
+			mut r_bm := idx.search_text(&bg, q, .any_term, fulltext.SearchOptions{
+				top_k:      top_k
+				threshold:  .none_threshold
+				count_mode: .top_k_upper_bound
+			})!
+			mut eq := r_ex.len() == r_bm.len() && r_ex.len() == top_k
+			if eq {
+				for i in 0 .. r_ex.len() {
+					if r_ex.at(i)!.doc_id != r_bm.at(i)!.doc_id
+						|| math.f64_bits(r_ex.at(i)!.score) != math.f64_bits(r_bm.at(i)!.score) {
+						eq = false
+						break
+					}
+				}
+			}
+			int_out = i64(r_bm.len())
+			bool_out = eq
+			bool_sec = r_bm.is_total_matched_exact()
+			r_bm.destroy()
+			r_ex.destroy()
+			idx.destroy()
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -724,6 +831,8 @@ fn test_search_fulltext_contract() ! {
 		'fulltext-unicode-profile-sfts-compat-and-mismatch',
 		'fulltext-shadow-migration-plan-and-cutover',
 		'fulltext-phrase-skip-intersection-parity',
+		'fulltext-bmw-bit-exact-topk-and-upper-bound',
+		'fulltext-bmw-robertson-negative-idf-safe-fallback',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'search-fulltext'

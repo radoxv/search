@@ -299,6 +299,149 @@ fn run_fuzzy_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			}
 			idx.destroy()
 		}
+		'fuzzy_trie_automaton' {
+			q := ctx.when_str(case_id, 'text_arg')!
+			top_k := int(ctx.when_int(case_id, 'int_limit')!)
+			max_d := int(ctx.when_int(case_id, 'int_arg')!)
+			mut tr := fuzzy.new_trie_index(drift_fuzzy_cfg(.bytes, .term_id_asc, .u18_0,
+				262144, 32))!
+			tr.add(1, 'temperatur')!
+			tr.add(2, 'temperature')!
+			tr.add(3, 'Temperature')!
+			tr.add(4, 'pressure')!
+			mut r_exact := tr.search(&bg, q, fuzzy.AutomatonSearchOptions{
+				top_k:        top_k
+				max_distance: max_d
+				max_states:   4096
+			})!
+			items_out = []json2.Any{cap: r_exact.len()}
+			for h in r_exact.hits_view() {
+				items_out << json2.Any('${h.term_id}')
+			}
+			bool_out = !r_exact.is_truncated() && r_exact.len() == 3
+			r_exact.destroy()
+			mut r_trunc := tr.search(&bg, q, fuzzy.AutomatonSearchOptions{
+				top_k:        top_k
+				max_distance: max_d
+				max_states:   1
+			})!
+			bool_sec = r_trunc.is_truncated()
+			r_trunc.destroy()
+			if mut bad := tr.search(&bg, q, fuzzy.AutomatonSearchOptions{
+				top_k:        top_k
+				max_distance: 3
+				max_states:   4096
+			})
+			{
+				bad.destroy()
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			tr.destroy()
+		}
+		'fuzzy_qgram_zero_fn' {
+			q_rep := ctx.when_str(case_id, 'text_arg')!
+			q_short := ctx.when_str(case_id, 'text_extra')!
+			q_win := int(ctx.when_int(case_id, 'int_limit')!)
+			base_cfg := drift_fuzzy_cfg(.bytes, .term_id_asc, .u18_0, 262144, 32)
+			if mut bad_q := fuzzy.new_qgram_index(fuzzy.QGramConfig{ base: base_cfg, q: 1 }) {
+				bad_q.destroy()
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			mut qg := fuzzy.new_qgram_index(fuzzy.QGramConfig{ base: base_cfg, q: q_win })!
+			qg.add(1, 'a')!
+			qg.add(2, 'ab')!
+			qg.add(3, 'xyz')!
+			qg.add(4, 'aaaaa')!
+			qg.add(5, 'aabaa')!
+			mut r_rep := qg.search(&bg, q_rep, fuzzy.SearchOptions{ top_k: 5, max_distance: 1 })!
+			items_out = []json2.Any{cap: r_rep.len()}
+			for h in r_rep.hits_view() {
+				items_out << json2.Any('${h.term_id}')
+			}
+			bool_out = r_rep.len() == 2 && r_rep.at(0)!.distance == 0 && r_rep.at(1)!.distance == 1
+			r_rep.destroy()
+			mut r_sh := qg.search(&bg, q_short, fuzzy.SearchOptions{ top_k: 5, max_distance: 1 })!
+			int_sec = i64(r_sh.len())
+			bool_sec = r_sh.len() == 2 && r_sh.at(0)!.term_id == 1 && r_sh.at(1)!.term_id == 2
+			r_sh.destroy()
+			qg.destroy()
+		}
+		'fuzzy_symspell_deletes' {
+			q := ctx.when_str(case_id, 'text_arg')!
+			max_d := int(ctx.when_int(case_id, 'int_limit')!)
+			plen := int(ctx.when_int(case_id, 'int_arg')!)
+			base_cfg := drift_fuzzy_cfg(.bytes, .term_id_asc, .u18_0, 524288, 32)
+			mut di := fuzzy.new_delete_index(fuzzy.DeleteConfig{
+				base:              base_cfg
+				max_edit_distance: max_d
+				prefix_length:     plen
+			})!
+			di.add(1, 'instrumentation')!
+			di.add(2, 'sensor')!
+			mut r := di.search(&bg, q, fuzzy.SearchOptions{ top_k: 3, max_distance: max_d })!
+			items_out = []json2.Any{cap: r.len()}
+			for h in r.hits_view() {
+				items_out << json2.Any('${h.term_id}')
+			}
+			int_sec = i64(if r.len() > 0 { r.at(0)!.distance } else { -1 })
+			bool_out = r.len() == 1 && r.at(0)!.term_id == 1
+			r.destroy()
+			if mut bad := di.search(&bg, q, fuzzy.SearchOptions{ top_k: 3, max_distance: max_d + 1 }) {
+				bad.destroy()
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			di.destroy()
+		}
+		'fuzzy_bktree_metric_osa' {
+			q := ctx.when_str(case_id, 'text_arg')!
+			top_k := int(ctx.when_int(case_id, 'int_limit')!)
+			base_cfg := drift_fuzzy_cfg(.bytes, .term_id_asc, .u18_0, 262144, 32)
+			if mut b_un := fuzzy.new_bktree_index(fuzzy.BkTreeConfig{
+				base:   base_cfg
+				metric: .unset
+			})
+			{
+				b_un.destroy()
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			if mut b_osa := fuzzy.new_bktree_index(fuzzy.BkTreeConfig{
+				base:   base_cfg
+				metric: .damerau_osa
+			})
+			{
+				b_osa.destroy()
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			mut bk := fuzzy.new_bktree_index(fuzzy.BkTreeConfig{
+				base:   base_cfg
+				metric: .levenshtein
+			})!
+			bk.add(1, 'book')!
+			bk.add(2, 'books')!
+			bk.add(3, 'cake')!
+			bk.add(4, 'boo')!
+			mut r := bk.search(&bg, q, fuzzy.SearchOptions{ top_k: top_k, max_distance: 1 })!
+			items_out = []json2.Any{cap: r.len()}
+			for h in r.hits_view() {
+				items_out << json2.Any('${h.term_id}')
+			}
+			bool_out = r.len() == 3 && r.at(0)!.distance == 0 && r.at(1)!.distance == 1
+				&& r.at(2)!.distance == 1
+			r.destroy()
+			bk.destroy()
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -349,6 +492,10 @@ fn test_search_fuzzy_contract() ! {
 		'fuzzy-unset-policy-and-invalid-config-rejected',
 		'fuzzy-invalid-utf8-empty-and-multi-token-rejected',
 		'fuzzy-zero-value-closed-and-canceled-ctx-rejected',
+		'fuzzy-trie-automaton-exact-and-truncated-budget',
+		'fuzzy-qgram-short-terms-repeated-grams-zero-fn',
+		'fuzzy-symspell-deletes-exact-and-bounds',
+		'fuzzy-bktree-metric-exact-and-osa-rejected',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'search-fuzzy'

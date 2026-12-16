@@ -4,6 +4,63 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+## 0.3.0
+
+- **`search.fuzzy` (`AC-58`, `AC-59`, `AC-60`, `AC-61`):**
+  - Add `TrieIndex` (`fuzzy/automaton.v`): exact parametric Levenshtein
+    automaton (`k <= 2`) intersected with a path-compressed `u32` symbol trie
+    over `.bytes`/`.codepoints`/`.graphemes`, with explicit
+    `AutomatonSearchOptions.max_states` budget and `is_truncated()` flag.
+  - Add `QGramIndex` (`fuzzy/qgram.v`): padded multiplicity-aware q-gram
+    inverted index (`2 <= q <= 6`) with exact `kernels.edit` verification and
+    automatic length-bucket fallback when `max(|q|, |t|) + q - 1 - k*q <= 0`,
+    guaranteeing 100% recall (0 false negatives) on short terms and repeated
+    q-grams across arbitrary `k`.
+  - Add `DeleteIndex` (`fuzzy/deletes.v`): prefix-bounded hash-only SymSpell
+    deletion index (`1 <= max_edit_distance <= 2`, `1 <= prefix_length <= 16`)
+    with strictly bounded RAM and exact `kernels.edit` verification.
+  - Add `BkTreeIndex` (`fuzzy/metric.v`): metric-space BK-Tree with subtree
+    length bounds and degeneration scan fallback, explicitly rejecting
+    non-metric distances lacking triangle inequality (`DistanceMetric.damerau_osa`)
+    fail-closed with `err_unsupported_metric` (`110513`).
+- **`search.fulltext` (`AC-62`):**
+  - Add `CountMode` (`.exact_total` default preserving zero drift vs
+    `.top_k_upper_bound` opt-in Block-Max WAND) to `SearchOptions`, plus
+    `SearchResult.is_total_matched_exact()` and `docs_evaluated()`.
+  - Maintain 64-posting `PostingBlock` metadata (`max_doc_id`, `max_tf`, exact
+    `min(doc_len / tf)` ratio) across `add`, `upsert`, `remove`, `snapshot`,
+    and `decode_bytes`, enabling conservative Block-Max WAND skipping
+    (`fulltext/bmw.v`) under `.lucene_non_negative` with bit-exact BM25 scores,
+    original term summation order, and deterministic tie-breaking, while safely
+    falling back to exhaustive evaluation under `.robertson_classic` (negative
+    IDF when `df > N / 2`).
+- **`search.vector` (`AC-64`, `AC-65`):**
+  - Add cache-tiled `Q x N` batched exact nearest-neighbor search
+    (`FlatIndex.nearest_batch`, `nearest_batch_filtered`, `BatchSearchResult`)
+    preserving bit-exact parity with single `FlatIndex.nearest` /
+    `nearest_filtered` across all metrics, `FpMode`, `zero_norm`, and
+    `tie_break`, while pre-validating all queries before empty short-circuits.
+  - Add selectivity-aware adaptive filtered planning (`FilterPlanMode`:
+    `.adaptive` default — bounded by `max(128, ef_search * m)` graph work; pass
+    `.force_hnsw` to force legacy graph-first search or `.force_exact` for
+    guaranteed 100% recall; plus `exact_filter_threshold` and transparent
+    `SearchResult.plan_used()` -> `SearchPlanKind` including `.quantized_approx`
+    and `.quantized_reranked`) to `HnswIndex.nearest_filtered` without
+    allocating intersection bitmaps.
+- **`search.quantize` (`AC-67`):**
+  - Add `RabitqIndex` (`quantize/rabitq.v`, `quantize/rabitq_codec.v`):
+    3-round seeded Rademacher-FWHT randomized orthogonal binary quantization,
+    4-bit asymmetric bit-plane POPCNT distance estimation, explicit
+    `RerankPolicy` (`.none_rerank` vs `.exact_rerank` with `rerank_k` exact
+    top-M reranking), `estimate_distance_for_id`, and CRC32C-framed `SRBQ`
+    versioned persistence (`encode_bytes`, `decode_rabitq_bytes`,
+    `save_to_store`, `load_rabitq_from_store`) validating rotation seed
+    fingerprints.
+- **Tooling & contracts:** bump version to `0.3.0` (`v.mod`, `search.v`),
+  extend `Makefile` `ext-probe` across all new Wave 9.4 APIs, add TSan
+  concurrent coverage for additive fuzzy indices and adaptive filtered HNSW,
+  and expand DRIFT contracts to `6 contracts / 79 cases`.
+
 ## 0.2.0
 
 - **`search.analyzer` (`RM-14`):** connect explicit `codec.text.UnicodeProfile`

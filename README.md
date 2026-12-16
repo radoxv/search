@@ -6,10 +6,12 @@
 [![Sponsor](https://img.shields.io/badge/sponsor-rad--ox-EA4AAA?style=flat-square&logo=githubsponsors)](https://github.com/sponsors/rad-ox)
 
 Full-text, fuzzy, and vector retrieval for V: versioned Unicode text analysis,
-BM25 inverted indexes over Roaring bitmaps with galloping positional skips,
-exact top-k fuzzy scanning, exact (`FlatIndex`) and HNSW nearest neighbors,
-product quantization, RRF/weighted hybrid fusion, and `storage.Store`
-persistence.
+BM25 inverted indexes over Roaring bitmaps with galloping positional skips and
+opt-in Block-Max WAND, exact fuzzy scanning plus Levenshtein automaton trie,
+q-gram, SymSpell, and BK-Tree indexes, exact batched (`FlatIndex`) and
+selectivity-adaptive filtered HNSW nearest neighbors, Product Quantization and
+RaBitQ randomized binary quantization with exact reranking, RRF/weighted hybrid
+fusion, and `storage.Store` persistence.
 
 - **Configurable ranking & metrics:** tokenizer rules, BM25 parameters, vector metric, zero-norm handling, HNSW parameters, PQ subspaces, and fusion weights are passed explicitly; `.unset` values return errors.
 - **Exact oracle alongside ANN:** `HnswIndex` and `QuantizedIndex` are approximate indexes evaluated by measured `recall@k` against `FlatIndex`, never claimed exact.
@@ -136,10 +138,10 @@ quantization, and `storage.Store` persistence (verified leak-free under
 | :--- | :--- | :--- |
 | [Search](docs/modules/search.md) | `import search` | `evaluate_at_k` (`recall@k`/`precision@k`), RRF and weighted `fuse`, transactional `HybridIndex` |
 | [Analyzer](docs/modules/analyzer.md) | `import search.analyzer` | Versioned Unicode `Analyzer` (`.u16_0` / `.u18_0`), `fingerprint_for()`, tokenization, case folding, bounded stopwords, `TokenStream` |
-| [Full-Text](docs/modules/fulltext.md) | `import search.fulltext` | Thread-safe inverted `Index` with Roaring postings, galloping phrase queries, BM25, `Snapshot`, SFTS v1/v2, `ShadowBuilder` migration contract |
-| [Fuzzy](docs/modules/fuzzy.md) | `import search.fuzzy` | Exact dynamic-threshold top-k fuzzy `Index` over `.bytes`/`.codepoints`/`.graphemes` backed by `kernels.edit` Myers64 & Ukkonen |
-| [Vector](docs/modules/vector.md) | `import search.vector` | `Metric` (L2²/L2/cosine/dot), exact `FlatIndex`, thread-safe `HnswIndex` with Roaring filters and `compact` |
-| [Quantize](docs/modules/quantize.md) | `import search.quantize` | Product Quantization `QuantizedIndex` with seeded k-means++ training, ADC search, and `storage.Store` snapshots |
+| [Full-Text](docs/modules/fulltext.md) | `import search.fulltext` | Thread-safe inverted `Index` with Roaring postings, galloping phrase queries, BM25 + opt-in Block-Max WAND (`CountMode`), `Snapshot`, SFTS v1/v2, `ShadowBuilder` migration contract |
+| [Fuzzy](docs/modules/fuzzy.md) | `import search.fuzzy` | Exact fuzzy retrieval over `.bytes`/`.codepoints`/`.graphemes`: `Index` scan, `TrieIndex` (Levenshtein automaton `k<=2`), `QGramIndex`, `DeleteIndex` (SymSpell), and `BkTreeIndex` |
+| [Vector](docs/modules/vector.md) | `import search.vector` | `Metric` (L2²/L2/cosine/dot), exact `FlatIndex` (single + cache-tiled `nearest_batch`), thread-safe `HnswIndex` with selectivity-adaptive filtered search and `compact` |
+| [Quantize](docs/modules/quantize.md) | `import search.quantize` | Product Quantization `QuantizedIndex` (k-means++/ADC) and `RabitqIndex` (randomized FWHT binary quantization + exact top-M rerank) with `storage.Store` snapshots |
 
 ## Scope & Limits
 
@@ -156,7 +158,7 @@ quantization, and `storage.Store` persistence (verified leak-free under
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (6 contracts / 69
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (6 contracts / 79
 cases). Install dependencies in `~/.vmodules` or as sibling
 checkouts.
 

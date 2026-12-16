@@ -5,6 +5,9 @@ import base.errors
 import base.resources
 import collections.bitset
 import collections.hash
+import kernels
+import kernels.numeric
+import math
 
 fn flat_entry_bytes(dim int) u64 {
 	return u64(dim) * u64(8) + u64(16)
@@ -529,6 +532,12 @@ fn (idx &FlatIndex) nearest_impl(ctx &bctx.Context, query []f64, k int, allow_id
 		unsafe { qbuf.free() }
 	}
 	prepare_vec_into(query, mut qbuf, dim, st.cfg.normalize, st.cfg.zero_norm)!
+	if st.cfg.metric == .cosine && st.cfg.zero_norm == .reject {
+		na := numeric.norm_l2(qbuf, .reject) or { return map_numeric_err(err) }
+		if na == 0.0 {
+			return errors.new_literal(err_zero_norm, .invalid_input, 'zero-norm query vector in cosine metric')
+		}
+	}
 	if st.live_count == 0 || (check_filter && allow_ids.cardinality() == 0) {
 		return new_search_result([]Neighbor{}, 0)
 	}
@@ -594,6 +603,456 @@ pub fn (idx &FlatIndex) nearest(ctx &bctx.Context, query []f64, k int) !SearchRe
 // nearest_filtered returns the exact top-k nearest neighbors whose IDs belong to allow_ids.
 pub fn (idx &FlatIndex) nearest_filtered(ctx &bctx.Context, query []f64, k int, allow_ids &bitset.Bitmap) !SearchResult {
 	return idx.nearest_impl(ctx, query, k, allow_ids, true)
+}
+
+fn flat_heap_sift_up_off(mut heaps []Neighbor, off int, idx_in int, tie TieBreakPolicy) {
+	mut idx := idx_in
+	for idx > 0 {
+		parent := (idx - 1) / 2
+		c := compare_neighbors(heaps[off + idx], heaps[off + parent], tie) or {
+			errors.destroy_error(err)
+			0
+		}
+		if -c >= 0 {
+			break
+		}
+		tmp := heaps[off + idx]
+		heaps[off + idx] = heaps[off + parent]
+		heaps[off + parent] = tmp
+		idx = parent
+	}
+}
+
+fn flat_heap_sift_down_off(mut heaps []Neighbor, off int, n int, idx_in int, tie TieBreakPolicy) {
+	mut idx := idx_in
+	for {
+		left := idx * 2 + 1
+		if left >= n {
+			break
+		}
+		right := left + 1
+		mut best := left
+		if right < n {
+			cr := compare_neighbors(heaps[off + right], heaps[off + left], tie) or {
+				errors.destroy_error(err)
+				0
+			}
+			if -cr < 0 {
+				best = right
+			}
+		}
+		cb := compare_neighbors(heaps[off + best], heaps[off + idx], tie) or {
+			errors.destroy_error(err)
+			0
+		}
+		if -cb >= 0 {
+			break
+		}
+		tmp := heaps[off + idx]
+		heaps[off + idx] = heaps[off + best]
+		heaps[off + best] = tmp
+		idx = best
+	}
+}
+
+@[inline]
+fn flat_batch_heap_consider(mut heaps []Neighbor, mut heap_lens []int, q int, cap_k int, cand Neighbor, tie TieBreakPolicy) ! {
+	off := q * cap_k
+	cur_len := heap_lens[q]
+	if cur_len < cap_k {
+		heaps[off + cur_len] = cand
+		heap_lens[q] = cur_len + 1
+		flat_heap_sift_up_off(mut heaps, off, cur_len, tie)
+		return
+	}
+	worst := heaps[off]
+	if cand.distance > worst.distance {
+		return
+	}
+	if cand.distance < worst.distance
+		|| (tie == .id_asc && cand.id < worst.id)
+		|| (tie == .id_desc && cand.id > worst.id) {
+		heaps[off] = cand
+		flat_heap_sift_down_off(mut heaps, off, cap_k, 0, tie)
+	}
+}
+
+// batch_l2sq_approx_4q computes exact bit-for-bit Metric.distance(.l2_squared, .approx)
+// for 4 queries against 1 shared database vector simultaneously, preserving each query's
+// independent 4-way (s0+s1)+(s2+s3) accumulation order while sharing db loads in registers.
+@[inline]
+fn batch_l2sq_approx_4q(qbuf []f64, q0_off int, q1_off int, q2_off int, q3_off int, db []f64, dim int) !(f64, f64, f64, f64) {
+	mut a0 := 0.0
+	mut a1 := 0.0
+	mut a2 := 0.0
+	mut a3 := 0.0
+	mut b0 := 0.0
+	mut b1 := 0.0
+	mut b2 := 0.0
+	mut b3 := 0.0
+	mut c0 := 0.0
+	mut c1 := 0.0
+	mut c2 := 0.0
+	mut c3 := 0.0
+	mut e0 := 0.0
+	mut e1 := 0.0
+	mut e2 := 0.0
+	mut e3 := 0.0
+	mut i := 0
+	for dim - i >= 4 {
+		v0 := db[i]
+		v1 := db[i + 1]
+		v2 := db[i + 2]
+		v3 := db[i + 3]
+
+		mut d0 := qbuf[q0_off + i] - v0
+		mut d1 := qbuf[q0_off + i + 1] - v1
+		mut d2 := qbuf[q0_off + i + 2] - v2
+		mut d3 := qbuf[q0_off + i + 3] - v3
+		a0 += d0 * d0
+		a1 += d1 * d1
+		a2 += d2 * d2
+		a3 += d3 * d3
+
+		d0 = qbuf[q1_off + i] - v0
+		d1 = qbuf[q1_off + i + 1] - v1
+		d2 = qbuf[q1_off + i + 2] - v2
+		d3 = qbuf[q1_off + i + 3] - v3
+		b0 += d0 * d0
+		b1 += d1 * d1
+		b2 += d2 * d2
+		b3 += d3 * d3
+
+		d0 = qbuf[q2_off + i] - v0
+		d1 = qbuf[q2_off + i + 1] - v1
+		d2 = qbuf[q2_off + i + 2] - v2
+		d3 = qbuf[q2_off + i + 3] - v3
+		c0 += d0 * d0
+		c1 += d1 * d1
+		c2 += d2 * d2
+		c3 += d3 * d3
+
+		d0 = qbuf[q3_off + i] - v0
+		d1 = qbuf[q3_off + i + 1] - v1
+		d2 = qbuf[q3_off + i + 2] - v2
+		d3 = qbuf[q3_off + i + 3] - v3
+		e0 += d0 * d0
+		e1 += d1 * d1
+		e2 += d2 * d2
+		e3 += d3 * d3
+
+		i += 4
+	}
+	for i < dim {
+		v := db[i]
+		mut d := qbuf[q0_off + i] - v
+		a0 += d * d
+		d = qbuf[q1_off + i] - v
+		b0 += d * d
+		d = qbuf[q2_off + i] - v
+		c0 += d * d
+		d = qbuf[q3_off + i] - v
+		e0 += d * d
+		i++
+	}
+	r0 := (a0 + a1) + (a2 + a3)
+	r1 := (b0 + b1) + (b2 + b3)
+	r2 := (c0 + c1) + (c2 + c3)
+	r3 := (e0 + e1) + (e2 + e3)
+	if !math.is_finite(r0) || !math.is_finite(r1) || !math.is_finite(r2) || !math.is_finite(r3) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite l2_squared distance')
+	}
+	return r0, r1, r2, r3
+}
+
+// batch_cosine_from_norms computes exact bit-for-bit cosine distance reusing precomputed
+// numeric.norm_l2 norms for q_slice and db_slice.
+@[inline]
+fn batch_cosine_from_norms(q_slice []f64, db_slice []f64, na f64, nb f64, fp_mode kernels.FpMode, zero_norm ZeroNormPolicy) !f64 {
+	if na == 0.0 || nb == 0.0 {
+		if zero_norm == .reject {
+			return errors.new_literal(err_zero_norm, .invalid_input, 'zero-norm vector in cosine metric')
+		}
+		return 2.0
+	}
+	dot := if fp_mode == .strict {
+		numeric.dot_compensated(q_slice, db_slice, .reject) or { return map_numeric_err(err) }
+	} else {
+		kernels.dot_f64(q_slice, db_slice, .approx, .reject) or { return map_kernels_err(err) }
+	}
+	mut cos_sim := (dot / na) / nb
+	if !math.is_finite(cos_sim) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite cosine similarity')
+	}
+	if cos_sim > 1.0 {
+		cos_sim = 1.0
+	} else if cos_sim < -1.0 {
+		cos_sim = -1.0
+	}
+	mut dist := 1.0 - cos_sim
+	if dist < 0.0 {
+		dist = 0.0
+	} else if dist > 2.0 {
+		dist = 2.0
+	}
+	return dist
+}
+
+fn (idx &FlatIndex) nearest_batch_impl(ctx &bctx.Context, queries []f64, query_count int, k int, allow_ids &bitset.Bitmap, check_filter bool) !BatchSearchResult {
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'flat index is uninitialized')
+	}
+	st := idx.state
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'flat index is closed')
+	}
+	check_ctx(ctx)!
+	if query_count < 1 || k < 1 {
+		return errors.new_literal(err_invalid_options, .invalid_input, 'query_count and k must be >= 1')
+	}
+	if check_filter && (allow_ids == unsafe { nil } || !allow_ids.is_valid()) {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'filter bitmap is uninitialized')
+	}
+	dim := st.cfg.dim
+	if u64(query_count) > u64(max_int) / u64(dim) || queries.len != query_count * dim {
+		return errors.new_literal(err_dim_mismatch, .invalid_input, 'batch queries length must equal query_count * dim')
+	}
+
+	// Pre-validate & normalize ALL query_count queries BEFORE short-circuiting on empty index
+	// or empty filter so invalid inputs (NaN/Inf, zero-norm) fail identically to single nearest().
+	total_q_elems := query_count * dim
+	mut qbuf := []f64{len: total_q_elems, cap: total_q_elems}
+	mut q_norms := []f64{}
+	if st.cfg.metric == .cosine {
+		q_norms = []f64{len: query_count, cap: query_count}
+	}
+	defer {
+		unsafe {
+			qbuf.free()
+			if q_norms.cap > 0 {
+				q_norms.free()
+			}
+		}
+	}
+	for q in 0 .. query_count {
+		q_off := q * dim
+		src_q := unsafe { queries[q_off..q_off + dim] }
+		mut dst_q := unsafe { qbuf[q_off..q_off + dim] }
+		prepare_vec_into(src_q, mut dst_q, dim, st.cfg.normalize, st.cfg.zero_norm)!
+		if st.cfg.metric == .cosine {
+			na := numeric.norm_l2(dst_q, .reject) or { return map_numeric_err(err) }
+			if na == 0.0 && st.cfg.zero_norm == .reject {
+				return errors.new_literal(err_zero_norm, .invalid_input, 'zero-norm query vector in cosine metric')
+			}
+			q_norms[q] = na
+		}
+	}
+
+	if st.live_count == 0 || (check_filter && allow_ids.cardinality() == 0) {
+		mut offs := []int{len: query_count, cap: query_count}
+		mut cnts := []int{len: query_count, cap: query_count}
+		return BatchSearchResult{
+			neighbors:   []Neighbor{}
+			offsets:     offs
+			counts:      cnts
+			q_count:     query_count
+			visited:     0
+			initialized: true
+		}
+	}
+
+	// Pre-filter live slots once across the entire query batch when check_filter is active.
+	mut active_slots := []int{}
+	mut n_slots := st.live_count
+	if check_filter {
+		est := allow_ids.cardinality()
+		init_cap := if est < u64(st.live_count) { int(est) } else { st.live_count }
+		active_slots = []int{cap: if init_cap > 0 { init_cap } else { 1 }}
+		unsafe { active_slots.flags.set(.noslices) }
+		for slot in 0 .. st.live_count {
+			if allow_ids.contains(u32(st.slot_ids[slot])) {
+				active_slots << slot
+			}
+		}
+		n_slots = active_slots.len
+	}
+	defer {
+		unsafe {
+			if active_slots.cap > 0 {
+				active_slots.free()
+			}
+		}
+	}
+	if n_slots == 0 {
+		mut offs := []int{len: query_count, cap: query_count}
+		mut cnts := []int{len: query_count, cap: query_count}
+		return BatchSearchResult{
+			neighbors:   []Neighbor{}
+			offsets:     offs
+			counts:      cnts
+			q_count:     query_count
+			visited:     0
+			initialized: true
+		}
+	}
+
+	cap_k := if k < n_slots { k } else { n_slots }
+	if u64(query_count) > u64(max_int) / u64(cap_k) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'batch result size overflows int')
+	}
+	total_heap := query_count * cap_k
+	mut heaps := []Neighbor{len: total_heap, cap: total_heap}
+	mut heap_lens := []int{len: query_count, cap: query_count}
+	defer {
+		unsafe {
+			heaps.free()
+			heap_lens.free()
+		}
+	}
+
+	tile_n := 64
+	tile_q := 8
+	mut db_norms := []f64{}
+	if st.cfg.metric == .cosine {
+		db_norms = []f64{len: tile_n, cap: tile_n}
+	}
+	defer {
+		unsafe {
+			if db_norms.cap > 0 {
+				db_norms.free()
+			}
+		}
+	}
+
+	mut visited := u64(0)
+	for s_start := 0; s_start < n_slots; s_start += tile_n {
+		check_ctx(ctx)!
+		s_end := if s_start + tile_n < n_slots { s_start + tile_n } else { n_slots }
+		t_len := s_end - s_start
+
+		if st.cfg.metric == .cosine {
+			for ti in 0 .. t_len {
+				slot := if check_filter { active_slots[s_start + ti] } else { s_start + ti }
+				base := slot * dim
+				db_slice := unsafe { st.vectors[base..base + dim] }
+				nb := numeric.norm_l2(db_slice, .reject) or { return map_numeric_err(err) }
+				if nb == 0.0 && st.cfg.zero_norm == .reject {
+					return errors.new_literal(err_zero_norm, .invalid_input, 'zero-norm vector in cosine metric')
+				}
+				db_norms[ti] = nb
+			}
+		}
+
+		for q_start := 0; q_start < query_count; q_start += tile_q {
+			q_end := if q_start + tile_q < query_count { q_start + tile_q } else { query_count }
+			if st.cfg.metric == .l2_squared && st.cfg.fp_mode == .approx {
+				for ti in 0 .. t_len {
+					slot := if check_filter { active_slots[s_start + ti] } else { s_start + ti }
+					vid := st.slot_ids[slot]
+					base := slot * dim
+					db_slice := unsafe { st.vectors[base..base + dim] }
+					mut q := q_start
+					for q_end - q >= 4 {
+						d0, d1, d2, d3 := batch_l2sq_approx_4q(qbuf, q * dim, (q + 1) * dim,
+							(q + 2) * dim, (q + 3) * dim, db_slice, dim)!
+						visited += 4
+						flat_batch_heap_consider(mut heaps, mut heap_lens, q, cap_k,
+							Neighbor{ id: vid, distance: d0 }, st.cfg.tie_break)!
+						flat_batch_heap_consider(mut heaps, mut heap_lens, q + 1, cap_k,
+							Neighbor{ id: vid, distance: d1 }, st.cfg.tie_break)!
+						flat_batch_heap_consider(mut heaps, mut heap_lens, q + 2, cap_k,
+							Neighbor{ id: vid, distance: d2 }, st.cfg.tie_break)!
+						flat_batch_heap_consider(mut heaps, mut heap_lens, q + 3, cap_k,
+							Neighbor{ id: vid, distance: d3 }, st.cfg.tie_break)!
+						q += 4
+					}
+					for q < q_end {
+						q_slice := unsafe { qbuf[q * dim..(q + 1) * dim] }
+						dist := st.metric.distance(q_slice, db_slice)!
+						visited++
+						flat_batch_heap_consider(mut heaps, mut heap_lens, q, cap_k,
+							Neighbor{ id: vid, distance: dist }, st.cfg.tie_break)!
+						q++
+					}
+				}
+			} else if st.cfg.metric == .cosine {
+				for ti in 0 .. t_len {
+					slot := if check_filter { active_slots[s_start + ti] } else { s_start + ti }
+					vid := st.slot_ids[slot]
+					base := slot * dim
+					db_slice := unsafe { st.vectors[base..base + dim] }
+					nb := db_norms[ti]
+					for q in q_start .. q_end {
+						q_slice := unsafe { qbuf[q * dim..(q + 1) * dim] }
+						dist := batch_cosine_from_norms(q_slice, db_slice, q_norms[q],
+							nb, st.cfg.fp_mode, st.cfg.zero_norm)!
+						visited++
+						flat_batch_heap_consider(mut heaps, mut heap_lens, q, cap_k,
+							Neighbor{ id: vid, distance: dist }, st.cfg.tie_break)!
+					}
+				}
+			} else {
+				for ti in 0 .. t_len {
+					slot := if check_filter { active_slots[s_start + ti] } else { s_start + ti }
+					vid := st.slot_ids[slot]
+					base := slot * dim
+					db_slice := unsafe { st.vectors[base..base + dim] }
+					for q in q_start .. q_end {
+						q_slice := unsafe { qbuf[q * dim..(q + 1) * dim] }
+						dist := st.metric.distance(q_slice, db_slice)!
+						visited++
+						flat_batch_heap_consider(mut heaps, mut heap_lens, q, cap_k,
+							Neighbor{ id: vid, distance: dist }, st.cfg.tie_break)!
+					}
+				}
+			}
+		}
+	}
+
+	mut total_out := 0
+	for q in 0 .. query_count {
+		total_out += heap_lens[q]
+	}
+	mut out_neighbors := []Neighbor{len: total_out, cap: total_out}
+	mut out_offsets := []int{len: query_count, cap: query_count}
+	mut out_counts := []int{len: query_count, cap: query_count}
+	mut cursor := 0
+	for q in 0 .. query_count {
+		cnt := heap_lens[q]
+		out_offsets[q] = cursor
+		out_counts[q] = cnt
+		if cnt > 0 {
+			h_off := q * cap_k
+			for i in 0 .. cnt {
+				out_neighbors[cursor + i] = heaps[h_off + i]
+			}
+			mut view := unsafe { out_neighbors[cursor..cursor + cnt] }
+			sort_neighbors_asc(mut view, st.cfg.tie_break)
+			cursor += cnt
+		}
+	}
+	visited_int := if visited > u64(max_int) { max_int } else { int(visited) }
+	return BatchSearchResult{
+		neighbors:   out_neighbors
+		offsets:     out_offsets
+		counts:      out_counts
+		q_count:     query_count
+		visited:     visited_int
+		initialized: true
+	}
+}
+
+// nearest_batch computes exact top-k nearest neighbors for query_count contiguous queries
+// (queries.len == query_count * dim) using cache-tiled Q x N evaluation with bit-exact parity
+// against repeated single-query FlatIndex.nearest calls.
+pub fn (idx &FlatIndex) nearest_batch(ctx &bctx.Context, queries []f64, query_count int, k int) !BatchSearchResult {
+	return idx.nearest_batch_impl(ctx, queries, query_count, k, unsafe { nil }, false)
+}
+
+// nearest_batch_filtered computes exact filtered top-k nearest neighbors for query_count
+// contiguous queries restricted to allow_ids with bit-exact parity against nearest_filtered.
+pub fn (idx &FlatIndex) nearest_batch_filtered(ctx &bctx.Context, queries []f64, query_count int, k int, allow_ids &bitset.Bitmap) !BatchSearchResult {
+	return idx.nearest_batch_impl(ctx, queries, query_count, k, allow_ids, true)
 }
 
 // nearest_into writes up to dst.len exact nearest neighbors into dst and returns count written.

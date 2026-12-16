@@ -389,3 +389,324 @@ fn test_law_ac57_exhaustive_dp_oracle_codepoints_graphemes_and_compaction() ! {
 	}
 	assert rg_zwj.len() == 1 && rg_zwj.at(0)!.term_id == 2 && rg_zwj.at(0)!.distance == 1
 }
+
+// Differential oracle across all 4 additive fuzzy structures (AC-58 TrieIndex, AC-59 QGramIndex,
+// AC-60 DeleteIndex, AC-61 BkTreeIndex) against independent brute-force Wagner-Fischer DP across
+// .bytes, .codepoints, and .graphemes with short terms, repeated grams, and both tie-breaks.
+fn test_law_all_fuzzy_indices_match_independent_wf_dp_oracle() ! {
+	bg := bctx.background()
+	words := [
+		'a',
+		'ab',
+		'abc',
+		'aaaaa',
+		'aabaa',
+		'banana',
+		'bandana',
+		'cabana',
+		'cat',
+		'bat',
+		'rat',
+		'hat',
+		'temperature',
+		'temperatur',
+		'tempering',
+		'café',
+		'cafe',
+		'naïve',
+		'naive',
+		'résumé',
+		'resume',
+		'über',
+		'uber',
+		'a👨‍👩‍👧‍👦b',
+		'cafe\u0301',
+	]
+	queries := [
+		'a',
+		'ab',
+		'aaaaa',
+		'banana',
+		'zat',
+		'temperatur',
+		'cafe',
+		'naive',
+		'resume',
+		'axb',
+	]
+	defer {
+		unsafe {
+			(&array(&words)).free()
+			(&array(&queries)).free()
+		}
+	}
+	units := [UnitKind.bytes, .codepoints, .graphemes]
+	ties := [TieBreakPolicy.term_id_asc, .term_id_desc]
+	defer {
+		unsafe {
+			(&array(&units)).free()
+			(&array(&ties)).free()
+		}
+	}
+	for unit in units {
+		for tie in ties {
+			cfg := IndexConfig{
+				analyzer:            analyzer.AnalyzerConfig{
+					version:            .v1
+					tokenizer:          .whitespace
+					normalize:          .none_norm
+					case_fold:          .ascii_lower
+					min_token_bytes:    1
+					max_token_bytes:    128
+					max_tokens_per_doc: 8
+					max_input_bytes:    256
+					max_output_bytes:   256
+					max_combining_run:  16
+					max_stopwords:      0
+					stopword_seed:      hash.HashSeed{ k0: 1, k1: 2 }
+				}
+				unicode_profile:     .u18_0
+				unit:                unit
+				tie_break:           tie
+				max_terms:           64
+				max_term_units:      64
+				memory_budget_bytes: 524288
+				hash_seed:           hash.HashSeed{ k0: 13, k1: 17 }
+			}
+			mut scan := new_index(cfg)!
+			mut tr := new_trie_index(cfg)!
+			mut qg2 := new_qgram_index(QGramConfig{ base: cfg, q: 2 })!
+			mut qg3 := new_qgram_index(QGramConfig{ base: cfg, q: 3 })!
+			mut di := new_delete_index(DeleteConfig{
+				base:              cfg
+				max_edit_distance: 2
+				prefix_length:     5
+			})!
+			mut bk := new_bktree_index(BkTreeConfig{
+				base:   cfg
+				metric: .levenshtein
+			})!
+			for wi, w in words {
+				id := TermId(wi + 1)
+				scan.add(id, w)!
+				tr.add(id, w)!
+				qg2.add(id, w)!
+				qg3.add(id, w)!
+				di.add(id, w)!
+				bk.add(id, w)!
+			}
+			for q in queries {
+				for max_d in 0 .. 3 {
+					opts := SearchOptions{
+						top_k:        5
+						max_distance: max_d
+					}
+					mut r_scan := scan.search(&bg, q, opts)!
+					mut r_tr := tr.search(&bg, q, AutomatonSearchOptions{
+						top_k:        5
+						max_distance: max_d
+						max_states:   65536
+					})!
+					mut r_qg2 := qg2.search(&bg, q, opts)!
+					mut r_qg3 := qg3.search(&bg, q, opts)!
+					mut r_di := di.search(&bg, q, opts)!
+					mut r_bk := bk.search(&bg, q, opts)!
+					assert !r_tr.is_truncated()
+					sv := r_scan.hits_view()
+					assert r_tr.len() == sv.len && r_qg2.len() == sv.len && r_qg3.len() == sv.len
+						&& r_di.len() == sv.len && r_bk.len() == sv.len
+					for i in 0 .. sv.len {
+						assert r_tr.at(i)!.term_id == sv[i].term_id
+							&& r_tr.at(i)!.distance == sv[i].distance
+						assert r_qg2.at(i)!.term_id == sv[i].term_id
+							&& r_qg2.at(i)!.distance == sv[i].distance
+						assert r_qg3.at(i)!.term_id == sv[i].term_id
+							&& r_qg3.at(i)!.distance == sv[i].distance
+						assert r_di.at(i)!.term_id == sv[i].term_id
+							&& r_di.at(i)!.distance == sv[i].distance
+						assert r_bk.at(i)!.term_id == sv[i].term_id
+							&& r_bk.at(i)!.distance == sv[i].distance
+					}
+					r_bk.destroy()
+					r_di.destroy()
+					r_qg3.destroy()
+					r_qg2.destroy()
+					r_tr.destroy()
+					r_scan.destroy()
+				}
+				// Also verify k=3 parity on QGramIndex & BkTreeIndex vs exact scan!
+				opts3 := SearchOptions{
+					top_k:        5
+					max_distance: 3
+				}
+				mut rs3 := scan.search(&bg, q, opts3)!
+				mut rq23 := qg2.search(&bg, q, opts3)!
+				mut rq33 := qg3.search(&bg, q, opts3)!
+				mut rbk3 := bk.search(&bg, q, opts3)!
+				sv3 := rs3.hits_view()
+				assert rq23.len() == sv3.len && rq33.len() == sv3.len && rbk3.len() == sv3.len
+				for i in 0 .. sv3.len {
+					assert rq23.at(i)!.term_id == sv3[i].term_id
+						&& rq23.at(i)!.distance == sv3[i].distance
+					assert rq33.at(i)!.term_id == sv3[i].term_id
+						&& rq33.at(i)!.distance == sv3[i].distance
+					assert rbk3.at(i)!.term_id == sv3[i].term_id
+						&& rbk3.at(i)!.distance == sv3[i].distance
+				}
+				rbk3.destroy()
+				rq33.destroy()
+				rq23.destroy()
+				rs3.destroy()
+			}
+			bk.destroy()
+			di.destroy()
+			qg3.destroy()
+			qg2.destroy()
+			tr.destroy()
+			scan.destroy()
+		}
+	}
+
+	// Independent Wagner-Fischer DP oracle directly (zero shared FuzzyData/kernels.edit code!)
+	// on .bytes mode + 2048-term BkTreeIndex degeneration scan fallback verification.
+	bytes_cfg := IndexConfig{
+		analyzer:            analyzer.AnalyzerConfig{
+			version:            .v1
+			tokenizer:          .whitespace
+			normalize:          .none_norm
+			case_fold:          .none_fold
+			min_token_bytes:    1
+			max_token_bytes:    64
+			max_tokens_per_doc: 8
+			max_input_bytes:    256
+			max_output_bytes:   256
+			max_combining_run:  16
+			max_stopwords:      0
+			stopword_seed:      hash.HashSeed{ k0: 1, k1: 2 }
+		}
+		unicode_profile:     .u18_0
+		unit:                .bytes
+		tie_break:           .term_id_asc
+		max_terms:           64
+		max_term_units:      64
+		memory_budget_bytes: 524288
+		hash_seed:           hash.HashSeed{ k0: 5, k1: 9 }
+	}
+	mut tr_dp := new_trie_index(bytes_cfg)!
+	mut qg_dp := new_qgram_index(QGramConfig{ base: bytes_cfg, q: 3 })!
+	mut di_dp := new_delete_index(DeleteConfig{
+		base:              bytes_cfg
+		max_edit_distance: 2
+		prefix_length:     5
+	})!
+	mut bk_dp := new_bktree_index(BkTreeConfig{ base: bytes_cfg, metric: .levenshtein })!
+	dp_words := ['a', 'ab', 'abc', 'aaaaa', 'aabaa', 'banana', 'bandana', 'cabana', 'cat', 'bat',
+		'rat', 'temperature', 'temperatur', 'tempering']
+	dp_queries := ['a', 'aaaaa', 'banana', 'zat', 'temperatur']
+	defer {
+		unsafe {
+			(&array(&dp_words)).free()
+			(&array(&dp_queries)).free()
+		}
+	}
+	for wi, w in dp_words {
+		id := TermId(wi + 1)
+		tr_dp.add(id, w)!
+		qg_dp.add(id, w)!
+		di_dp.add(id, w)!
+		bk_dp.add(id, w)!
+	}
+	for q in dp_queries {
+		q_b := q.bytes()
+		mut want := []OracleHit{cap: dp_words.len}
+		unsafe { want.flags.set(.noslices) }
+		for wi, w in dp_words {
+			wb := w.bytes()
+			d := oracle_wf_u8(q_b, wb)
+			unsafe { wb.free() }
+			if d <= 2 {
+				want << OracleHit{
+					id:   TermId(wi + 1)
+					dist: d
+				}
+			}
+		}
+		unsafe { q_b.free() }
+		oracle_sort_hits(mut want, .term_id_asc)
+		exp_n := if want.len < 5 { want.len } else { 5 }
+		mut rt := tr_dp.search(&bg, q, AutomatonSearchOptions{
+			top_k:        5
+			max_distance: 2
+			max_states:   65536
+		}) or {
+			unsafe { want.free() }
+			return err
+		}
+		mut rq := qg_dp.search(&bg, q, SearchOptions{ top_k: 5, max_distance: 2 }) or {
+			rt.destroy()
+			unsafe { want.free() }
+			return err
+		}
+		mut rd := di_dp.search(&bg, q, SearchOptions{ top_k: 5, max_distance: 2 }) or {
+			rq.destroy()
+			rt.destroy()
+			unsafe { want.free() }
+			return err
+		}
+		mut rb := bk_dp.search(&bg, q, SearchOptions{ top_k: 5, max_distance: 2 }) or {
+			rd.destroy()
+			rq.destroy()
+			rt.destroy()
+			unsafe { want.free() }
+			return err
+		}
+		assert !rt.is_truncated() && rt.len() == exp_n && rq.len() == exp_n && rd.len() == exp_n
+			&& rb.len() == exp_n
+		for i in 0 .. exp_n {
+			assert rt.hits_view()[i].term_id == want[i].id
+				&& rt.hits_view()[i].distance == want[i].dist
+			assert rq.hits_view()[i].term_id == want[i].id
+				&& rq.hits_view()[i].distance == want[i].dist
+			assert rd.hits_view()[i].term_id == want[i].id
+				&& rd.hits_view()[i].distance == want[i].dist
+			assert rb.hits_view()[i].term_id == want[i].id
+				&& rb.hits_view()[i].distance == want[i].dist
+		}
+		rb.destroy()
+		rd.destroy()
+		rq.destroy()
+		rt.destroy()
+		unsafe { want.free() }
+	}
+	bk_dp.destroy()
+	di_dp.destroy()
+	qg_dp.destroy()
+	tr_dp.destroy()
+
+	// Exercise BK-Tree degeneration scan fallback (>= 2048 terms, k=2).
+	big_cfg := IndexConfig{
+		...bytes_cfg
+		max_terms:           2200
+		memory_budget_bytes: 4194304
+	}
+	mut bk_big := new_bktree_index(BkTreeConfig{ base: big_cfg, metric: .levenshtein })!
+	mut rng_bk := random.seeded(random.seed_from_u64(0xac61_2048), .pcg32_v1)!
+	for i := 1; i <= 2060; i++ {
+		mut buf := []u8{len: 8, cap: 8}
+		for j in 0 .. 8 {
+			buf[j] = u8(`a`) + u8(rng_bk.next_u64_bounded(12) or { 0 })
+		}
+		w := buf.bytestr()
+		unsafe { buf.free() }
+		bk_big.add(TermId(i), w) or {
+			unsafe { w.free() }
+			return err
+		}
+		unsafe { w.free() }
+	}
+	bk_big.upsert(1, 'abcdefgh')!
+	mut r_big := bk_big.search(&bg, 'abcdefgx', SearchOptions{ top_k: 5, max_distance: 2 })!
+	assert r_big.len() >= 1 && r_big.at(0)!.term_id == 1 && r_big.at(0)!.distance == 1
+	r_big.destroy()
+	bk_big.destroy()
+}

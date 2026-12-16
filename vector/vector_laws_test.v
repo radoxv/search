@@ -421,3 +421,66 @@ fn test_law_hnsw_tombstone_compact_recall() ! {
 	hnsw.destroy()
 	flat.destroy()
 }
+
+fn test_law_flat_batch_and_adaptive_filtered_exact_oracle() ! {
+	ctx := bctx.background()
+	n := 120
+	dim := 16
+	mut rng := random.seeded(random.seed_from_u64(0xac6465), .pcg32_v1)!
+	mut vecs := []f64{len: n * dim, cap: n * dim}
+	mut queries := []f64{len: 12 * dim, cap: 12 * dim}
+	defer {
+		unsafe {
+			vecs.free()
+			queries.free()
+		}
+	}
+	for i in 0 .. n * dim {
+		vecs[i] = rng.uniform_f64(-3.0, 3.0)!
+	}
+	for i in 0 .. 12 * dim {
+		queries[i] = rng.uniform_f64(-3.0, 3.0)!
+	}
+	mut flat := new_flat_index(FlatConfig{
+		dim:                 dim
+		metric:              .cosine
+		fp_mode:             .approx
+		normalize:           .l2_normalize
+		zero_norm:           .max_distance
+		tie_break:           .id_asc
+		max_vectors:         n + 8
+		max_containers:      16
+		memory_budget_bytes: 1048576
+		checksum:            .crc32c
+	})!
+	defer {
+		flat.destroy()
+	}
+	mut zero_v := []f64{len: dim, cap: dim}
+	defer {
+		unsafe { zero_v.free() }
+	}
+	flat.add(1, zero_v)!
+	for i := 1; i < n; i++ {
+		flat.add(VectorId(i + 1), unsafe { vecs[i * dim..(i + 1) * dim] })!
+	}
+	for j in 0 .. dim {
+		queries[j] = 0.0
+	}
+	mut br := flat.nearest_batch(&ctx, queries, 12, 8)!
+	defer {
+		br.destroy()
+	}
+	for qi in 0 .. 12 {
+		qs := unsafe { queries[qi * dim..(qi + 1) * dim] }
+		mut sr := flat.nearest(&ctx, qs, 8)!
+		bv := br.neighbors_view_at(qi)!
+		sv := sr.neighbors_view()
+		assert bv.len == sv.len
+		for r in 0 .. sv.len {
+			assert bv[r].id == sv[r].id
+			assert math.f64_bits(bv[r].distance) == math.f64_bits(sv[r].distance)
+		}
+		sr.destroy()
+	}
+}

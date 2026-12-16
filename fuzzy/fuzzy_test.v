@@ -513,3 +513,591 @@ fn test_grapheme_small_max_terms_churn_reclamation_and_bounds() ! {
 		errors.destroy_error(err)
 	}
 }
+
+fn test_trie_automaton_exact_truncated_and_errors() ! {
+	bg := bctx.background()
+	cfg := make_fuzzy_cfg(.bytes, .term_id_asc, .u18_0, 262144)
+	mut tr := new_trie_index(cfg)!
+	defer {
+		tr.destroy()
+	}
+	assert tr.is_valid() && tr.unit_kind() == .bytes && tr.unicode_profile() == .u18_0
+	assert tr.analyzer_fingerprint() != 0
+
+	// Duplicate analyzed term strings under distinct TermIds must both be returned cleanly.
+	tr.add(10, 'temperature')!
+	tr.add(20, 'Temperature')!
+	tr.add(30, 'temperatur')!
+	tr.add(40, 'tempering')!
+	tr.add(50, 'tempo')!
+	tr.add(60, 'temporar')!
+	assert tr.term_count() == 6 && tr.contains(20)
+
+	// Exact top-k with ample max_states: truncated == false.
+	mut r1 := tr.search(&bg, 'temperatur', AutomatonSearchOptions{
+		top_k:        4
+		max_distance: 2
+		max_states:   4096
+	})!
+	defer {
+		r1.destroy()
+	}
+	assert r1.is_valid() && !r1.is_truncated()
+	assert r1.len() == 3
+	assert r1.at(0)!.term_id == 30 && r1.at(0)!.distance == 0
+	assert r1.at(1)!.term_id == 10 && r1.at(1)!.distance == 1
+	assert r1.at(2)!.term_id == 20 && r1.at(2)!.distance == 1
+	assert r1.term_str(0)! == 'temperatur'
+
+	// Tight max_states triggers explicit truncated == true without crashing or leaking.
+	mut r_trunc := tr.search(&bg, 'temperatur', AutomatonSearchOptions{
+		top_k:        4
+		max_distance: 2
+		max_states:   1
+	})!
+	defer {
+		r_trunc.destroy()
+	}
+	assert r_trunc.is_truncated() && r_trunc.states_visited() == 1
+
+	// Upsert + remove update trie cleanly.
+	tr.upsert(50, 'temperatures')!
+	rm := tr.remove(20)!
+	assert rm.removed && !tr.contains(20) && tr.term_count() == 5
+	mut r2 := tr.search(&bg, 'temperatures', AutomatonSearchOptions{
+		top_k:        3
+		max_distance: 1
+		max_states:   4096
+	})!
+	defer {
+		r2.destroy()
+	}
+	assert !r2.is_truncated() && r2.len() == 2
+	assert r2.at(0)!.term_id == 50 && r2.at(0)!.distance == 0
+	assert r2.at(1)!.term_id == 10 && r2.at(1)!.distance == 1
+
+	// Fail-closed options: max_distance > 2, max_states < 1, zero-value, closed.
+	if mut bad_k := tr.search(&bg, 'tempo', AutomatonSearchOptions{
+		top_k:        2
+		max_distance: 3
+		max_states:   100
+	})
+	{
+		bad_k.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_query
+		errors.destroy_error(err)
+	}
+	if mut bad_st := tr.search(&bg, 'tempo', AutomatonSearchOptions{
+		top_k:        2
+		max_distance: 1
+		max_states:   0
+	})
+	{
+		bad_st.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_query
+		errors.destroy_error(err)
+	}
+	mut zt := TrieIndex{}
+	if mut rz := zt.search(&bg, 'x', AutomatonSearchOptions{
+		top_k:        1
+		max_distance: 1
+		max_states:   10
+	})
+	{
+		rz.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	tr.close()!
+	if _ := tr.add(99, 'late') {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_closed
+		errors.destroy_error(err)
+	}
+}
+
+fn test_qgram_short_terms_repeated_grams_and_errors() ! {
+	bg := bctx.background()
+	base_cfg := make_fuzzy_cfg(.bytes, .term_id_asc, .u18_0, 262144)
+	// Invalid q rejected fail-closed.
+	if mut bad1 := new_qgram_index(QGramConfig{ base: base_cfg, q: 1 }) {
+		bad1.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	if mut bad7 := new_qgram_index(QGramConfig{ base: base_cfg, q: 7 }) {
+		bad7.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	mut qg := new_qgram_index(QGramConfig{ base: base_cfg, q: 3 })!
+	defer {
+		qg.destroy()
+	}
+	assert qg.is_valid() && qg.q() == 3
+	// Short terms (< q), repeated-gram terms, and longer terms.
+	qg.add(1, 'a')!
+	qg.add(2, 'ab')!
+	qg.add(3, 'abc')!
+	qg.add(4, 'aaaaa')!
+	qg.add(5, 'aabaa')!
+	qg.add(6, 'banana')!
+	qg.add(7, 'bandana')!
+	qg.add(8, 'cabana')!
+
+	// Short query 'a' with k=1 must find 'a' (d=0) and 'ab' (d=1) via fallback (0 FN).
+	mut rs := qg.search(&bg, 'a', SearchOptions{ top_k: 5, max_distance: 1 })!
+	defer {
+		rs.destroy()
+	}
+	assert rs.len() == 2 && rs.at(0)!.term_id == 1 && rs.at(1)!.term_id == 2
+
+	// Repeated q-gram query 'aaaaa' with k=1 MUST find 'aabaa' (d=1) — tests multiplicity!
+	mut rr := qg.search(&bg, 'aaaaa', SearchOptions{ top_k: 5, max_distance: 1 })!
+	defer {
+		rr.destroy()
+	}
+	assert rr.len() == 2 && rr.at(0)!.term_id == 4 && rr.at(1)!.term_id == 5
+
+	// k=2 on 'banana' finds 'banana'(0), 'bandana'(1), 'cabana'(2).
+	mut rb := qg.search(&bg, 'banana', SearchOptions{ top_k: 5, max_distance: 2 })!
+	defer {
+		rb.destroy()
+	}
+	assert rb.len() == 3
+	assert rb.at(0)!.term_id == 6 && rb.at(0)!.distance == 0
+	assert rb.at(1)!.term_id == 7 && rb.at(1)!.distance == 1
+	assert rb.at(2)!.term_id == 8 && rb.at(2)!.distance == 2
+
+	// Upsert + remove update postings and length buckets cleanly.
+	qg.upsert(8, 'bananas')!
+	_ = qg.remove(2)!
+	assert !qg.contains(2) && qg.term_count() == 7
+	mut rb2 := qg.search(&bg, 'banana', SearchOptions{ top_k: 5, max_distance: 1 })!
+	defer {
+		rb2.destroy()
+	}
+	assert rb2.len() == 3
+	assert rb2.at(0)!.term_id == 6 && rb2.at(1)!.term_id == 7 && rb2.at(2)!.term_id == 8
+}
+
+fn test_symspell_deletes_and_bktree_osa_fail_closed() ! {
+	bg := bctx.background()
+	base_cfg := make_fuzzy_cfg(.bytes, .term_id_asc, .u18_0, 524288)
+
+	// AC-60: SymSpell DeleteIndex
+	if mut bd := new_delete_index(DeleteConfig{
+		base:              base_cfg
+		max_edit_distance: 3
+		prefix_length:     7
+	})
+	{
+		bd.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	mut di := new_delete_index(DeleteConfig{
+		base:              base_cfg
+		max_edit_distance: 2
+		prefix_length:     6
+	})!
+	defer {
+		di.destroy()
+	}
+	assert di.is_valid() && di.max_edit_distance() == 2 && di.prefix_length() == 6
+	di.add(1, 'instrumentation')!
+	di.add(2, 'instrumented')!
+	di.add(3, 'instrument')!
+	di.add(4, 'cat')!
+	di.add(5, 'car')!
+	di.add(6, 'a')!
+
+	// Query exceeding prefix_length still finds exact k=2 matches!
+	mut r_long := di.search(&bg, 'instrumentatxon', SearchOptions{ top_k: 3, max_distance: 2 })!
+	defer {
+		r_long.destroy()
+	}
+	assert r_long.len() == 1 && r_long.at(0)!.term_id == 1 && r_long.at(0)!.distance == 1
+
+	// Query exceeding configured max_edit_distance fails closed.
+	if mut r_bad := di.search(&bg, 'cat', SearchOptions{ top_k: 3, max_distance: 3 }) {
+		r_bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_query
+		errors.destroy_error(err)
+	}
+
+	// AC-61: BK-Tree strictly rejects .damerau_osa (violates triangle inequality) and .unset!
+	if mut bk_unset := new_bktree_index(BkTreeConfig{
+		base:   base_cfg
+		metric: .unset
+	})
+	{
+		bk_unset.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	if mut bk_osa := new_bktree_index(BkTreeConfig{
+		base:   base_cfg
+		metric: .damerau_osa
+	})
+	{
+		bk_osa.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_unsupported_metric
+		assert errors.category_of(err) == .unsupported
+		errors.destroy_error(err)
+	}
+
+	mut bk := new_bktree_index(BkTreeConfig{
+		base:   base_cfg
+		metric: .levenshtein
+	})!
+	defer {
+		bk.destroy()
+	}
+	assert bk.is_valid() && bk.metric() == .levenshtein
+	bk.add(1, 'book')!
+	bk.add(2, 'books')!
+	bk.add(3, 'cake')!
+	bk.add(4, 'boo')!
+	bk.add(5, 'book')! // duplicate string under distinct TermId
+	mut rbk := bk.search(&bg, 'book', SearchOptions{ top_k: 4, max_distance: 1 })!
+	defer {
+		rbk.destroy()
+	}
+	assert rbk.len() == 4
+	assert rbk.at(0)!.term_id == 1 && rbk.at(0)!.distance == 0
+	assert rbk.at(1)!.term_id == 5 && rbk.at(1)!.distance == 0
+	assert rbk.at(2)!.term_id == 2 && rbk.at(2)!.distance == 1
+	assert rbk.at(3)!.term_id == 4 && rbk.at(3)!.distance == 1
+	_ = bk.remove(1)!
+	assert !bk.contains(1) && bk.contains(5) && bk.term_count() == 4
+}
+
+struct FuzzyMultiWorkerArgs {
+	trie   TrieIndex
+	qgram  QGramIndex
+	del    DeleteIndex
+	bk     BkTreeIndex
+	errors &i64
+}
+
+fn fuzzy_multi_worker(args FuzzyMultiWorkerArgs) {
+	mut tr := args.trie
+	mut qg := args.qgram
+	mut di := args.del
+	mut bk := args.bk
+	defer {
+		tr.destroy()
+		qg.destroy()
+		di.destroy()
+		bk.destroy()
+	}
+	bg := bctx.background()
+	for _ in 0 .. 20 {
+		mut rt := tr.search(&bg, 'temperatur', AutomatonSearchOptions{
+			top_k:        3
+			max_distance: 2
+			max_states:   4096
+		}) or {
+			errors.destroy_error(err)
+			_ = stdatomic.add_i64(args.errors, 1)
+			continue
+		}
+		if rt.len() < 1 {
+			_ = stdatomic.add_i64(args.errors, 1)
+		}
+		rt.destroy()
+
+		mut rq := qg.search(&bg, 'temperatur', SearchOptions{ top_k: 3, max_distance: 2 }) or {
+			errors.destroy_error(err)
+			_ = stdatomic.add_i64(args.errors, 1)
+			continue
+		}
+		if rq.len() < 1 {
+			_ = stdatomic.add_i64(args.errors, 1)
+		}
+		rq.destroy()
+
+		mut rd := di.search(&bg, 'temperatur', SearchOptions{ top_k: 3, max_distance: 2 }) or {
+			errors.destroy_error(err)
+			_ = stdatomic.add_i64(args.errors, 1)
+			continue
+		}
+		if rd.len() < 1 {
+			_ = stdatomic.add_i64(args.errors, 1)
+		}
+		rd.destroy()
+
+		mut rb := bk.search(&bg, 'temperatur', SearchOptions{ top_k: 3, max_distance: 2 }) or {
+			errors.destroy_error(err)
+			_ = stdatomic.add_i64(args.errors, 1)
+			continue
+		}
+		if rb.len() < 1 {
+			_ = stdatomic.add_i64(args.errors, 1)
+		}
+		rb.destroy()
+	}
+}
+
+struct FuzzyTsanBox {
+mut:
+	errors i64
+}
+
+fn run_additive_fuzzy_workers(a1 FuzzyMultiWorkerArgs, a2 FuzzyMultiWorkerArgs, a3 FuzzyMultiWorkerArgs, a4 FuzzyMultiWorkerArgs) {
+	t1 := spawn fuzzy_multi_worker(a1)
+	t2 := spawn fuzzy_multi_worker(a2)
+	t3 := spawn fuzzy_multi_worker(a3)
+	t4 := spawn fuzzy_multi_worker(a4)
+	t1.wait()
+	t2.wait()
+	t3.wait()
+	t4.wait()
+}
+
+fn test_concurrent_additive_fuzzy_indices_tsan() ! {
+	cfg := make_fuzzy_cfg(.bytes, .term_id_asc, .u18_0, 524288)
+	mut tr := new_trie_index(cfg)!
+	mut qg := new_qgram_index(QGramConfig{ base: cfg, q: 3 })!
+	mut di := new_delete_index(DeleteConfig{ base: cfg, max_edit_distance: 2, prefix_length: 7 })!
+	mut bk := new_bktree_index(BkTreeConfig{ base: cfg, metric: .levenshtein })!
+	words := ['temperature', 'temperatur', 'tempering', 'pressure', 'sensor', 'turbine']
+	defer {
+		unsafe { (&array(&words)).free() }
+	}
+	for i, w in words {
+		id := TermId(i + 1)
+		tr.add(id, w)!
+		qg.add(id, w)!
+		di.add(id, w)!
+		bk.add(id, w)!
+	}
+
+	mut box := &FuzzyTsanBox{}
+	a1 := FuzzyMultiWorkerArgs{
+		trie:   tr.clone_handle()!
+		qgram:  qg.clone_handle()!
+		del:    di.clone_handle()!
+		bk:     bk.clone_handle()!
+		errors: &box.errors
+	}
+	a2 := FuzzyMultiWorkerArgs{
+		trie:   tr.clone_handle()!
+		qgram:  qg.clone_handle()!
+		del:    di.clone_handle()!
+		bk:     bk.clone_handle()!
+		errors: &box.errors
+	}
+	a3 := FuzzyMultiWorkerArgs{
+		trie:   tr.clone_handle()!
+		qgram:  qg.clone_handle()!
+		del:    di.clone_handle()!
+		bk:     bk.clone_handle()!
+		errors: &box.errors
+	}
+	a4 := FuzzyMultiWorkerArgs{
+		trie:   tr.clone_handle()!
+		qgram:  qg.clone_handle()!
+		del:    di.clone_handle()!
+		bk:     bk.clone_handle()!
+		errors: &box.errors
+	}
+	run_additive_fuzzy_workers(a1, a2, a3, a4)
+	errs := stdatomic.load_i64(&box.errors)
+	unsafe { free(box) }
+	tr.destroy()
+	qg.destroy()
+	di.destroy()
+	bk.destroy()
+	assert errs == 0
+}
+
+fn test_fuzzy_grapheme_rejected_add_nfd_expansion_churn_and_max_int_k() ! {
+	bg := bctx.background()
+	// 1. B1 regression: rejected over-budget add in .graphemes mode after remove triggers cluster
+	// compaction; TrieIndex, QGramIndex, and DeleteIndex must resync and still find 'def' at k=0!
+	g_cfg := IndexConfig{
+		...make_fuzzy_cfg(.graphemes, .term_id_asc, .u18_0, 520)
+		max_terms:      4
+		max_term_units: 32
+	}
+	mut g_tr := new_trie_index(g_cfg)!
+	g_tr.add(1, 'abc')!
+	g_tr.add(2, 'def')!
+	_ = g_tr.remove(1)!
+	if _ := g_tr.add(3, 'abcdefghijklmnopqrstuvwxyz') {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	mut r_gtr := g_tr.search(&bg, 'def', AutomatonSearchOptions{
+		top_k:        3
+		max_distance: 0
+		max_states:   1024
+	})!
+	assert r_gtr.len() == 1 && r_gtr.at(0)!.term_id == 2 && r_gtr.at(0)!.distance == 0
+	r_gtr.destroy()
+	g_tr.destroy()
+
+	g_qcfg := QGramConfig{
+		base: IndexConfig{
+			...make_fuzzy_cfg(.graphemes, .term_id_asc, .u18_0, 760)
+			max_terms:      4
+			max_term_units: 32
+		}
+		q:    2
+	}
+	mut g_qg := new_qgram_index(g_qcfg)!
+	g_qg.add(1, 'abc')!
+	g_qg.add(2, 'def')!
+	_ = g_qg.remove(1)!
+	if _ := g_qg.add(3, 'abcdefghijklmnopqrstuvwxyz') {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	mut r_gqg := g_qg.search(&bg, 'def', SearchOptions{ top_k: 3, max_distance: 0 })!
+	assert r_gqg.len() == 1 && r_gqg.at(0)!.term_id == 2 && r_gqg.at(0)!.distance == 0
+	r_gqg.destroy()
+	g_qg.destroy()
+
+	g_dcfg := DeleteConfig{
+		base:              IndexConfig{
+			...make_fuzzy_cfg(.graphemes, .term_id_asc, .u18_0, 760)
+			max_terms:      4
+			max_term_units: 32
+		}
+		max_edit_distance: 1
+		prefix_length:     4
+	}
+	mut g_di := new_delete_index(g_dcfg)!
+	g_di.add(1, 'abc')!
+	g_di.add(2, 'def')!
+	_ = g_di.remove(1)!
+	if _ := g_di.add(3, 'abcdefghijklmnopqrstuvwxyz') {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	mut r_gdi := g_di.search(&bg, 'def', SearchOptions{ top_k: 3, max_distance: 0 })!
+	assert r_gdi.len() == 1 && r_gdi.at(0)!.term_id == 2 && r_gdi.at(0)!.distance == 0
+	r_gdi.destroy()
+	g_di.destroy()
+
+	// 2. B2 regression: Unicode NFD expansion ('각' 3B raw -> 9B NFD) must be preflighted accurately!
+	nfd_az := analyzer.AnalyzerConfig{
+		version:            .v1
+		tokenizer:          .whitespace
+		normalize:          .nfd
+		case_fold:          .none_fold
+		min_token_bytes:    1
+		max_token_bytes:    64
+		max_tokens_per_doc: 8
+		max_input_bytes:    256
+		max_output_bytes:   256
+		max_combining_run:  16
+		max_stopwords:      0
+		stopword_seed:      hash.HashSeed{ k0: 1, k1: 2 }
+	}
+	nfd_qcfg := QGramConfig{
+		base: IndexConfig{
+			analyzer:            nfd_az
+			unicode_profile:     .u18_0
+			unit:                .bytes
+			tie_break:           .term_id_asc
+			max_terms:           2
+			max_term_units:      16
+			memory_budget_bytes: 300
+			hash_seed:           hash.HashSeed{ k0: 3, k1: 4 }
+		}
+		q:    2
+	}
+	mut nfd_qg := new_qgram_index(nfd_qcfg)!
+	if _ := nfd_qg.add(1, '각') {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert nfd_qg.term_count() == 0 && !nfd_qg.contains(1)
+	nfd_qg.destroy()
+
+	// 3. M1/M2 churn regression: max_terms=1 identical upsert + 40 fresh unique upserts never leak keys!
+	one_qcfg := QGramConfig{
+		base: IndexConfig{
+			...make_fuzzy_cfg(.bytes, .term_id_asc, .u18_0, 65536)
+			max_terms:      1
+			max_term_units: 8
+		}
+		q:    2
+	}
+	mut q_churn := new_qgram_index(one_qcfg)!
+	q_churn.add(1, 'ab')!
+	q_churn.upsert(1, 'ab')!
+	churn_words := ['aa', 'bb', 'cc', 'dd', 'ee', 'ff', 'gg', 'hh', 'ii', 'jj', 'kk', 'll', 'mm',
+		'nn', 'oo', 'pp', 'qq', 'rr', 'ss', 'tt']
+	defer {
+		unsafe { (&array(&churn_words)).free() }
+	}
+	for w in churn_words {
+		q_churn.upsert(1, w)!
+	}
+	assert q_churn.term_count() == 1
+	// Overflow-safe max_distance = max_int must return exact match without signed overflow!
+	mut r_max_q := q_churn.search(&bg, 'tt', SearchOptions{ top_k: 3, max_distance: max_int })!
+	assert r_max_q.len() == 1 && r_max_q.at(0)!.term_id == 1 && r_max_q.at(0)!.distance == 0
+	r_max_q.destroy()
+	q_churn.destroy()
+
+	one_dcfg := DeleteConfig{
+		base:              IndexConfig{
+			...make_fuzzy_cfg(.bytes, .term_id_asc, .u18_0, 65536)
+			max_terms:      1
+			max_term_units: 8
+		}
+		max_edit_distance: 1
+		prefix_length:     1
+	}
+	mut d_churn := new_delete_index(one_dcfg)!
+	d_churn.add(1, 'a')!
+	d_churn.upsert(1, 'a')!
+	for w in churn_words {
+		d_churn.upsert(1, w)!
+	}
+	assert d_churn.term_count() == 1
+	d_churn.destroy()
+
+	mut bk_max := new_bktree_index(BkTreeConfig{
+		base:   make_fuzzy_cfg(.bytes, .term_id_asc, .u18_0, 65536)
+		metric: .levenshtein
+	})!
+	bk_max.add(1, 'tt')!
+	mut r_max_bk := bk_max.search(&bg, 'tt', SearchOptions{ top_k: 3, max_distance: max_int })!
+	assert r_max_bk.len() == 1 && r_max_bk.at(0)!.term_id == 1 && r_max_bk.at(0)!.distance == 0
+	r_max_bk.destroy()
+	bk_max.destroy()
+}

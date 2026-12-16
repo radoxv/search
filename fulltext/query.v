@@ -880,6 +880,8 @@ fn (d &FullTextData) finalize_eval_result(ctx &bctx.Context, mut er EvalResult, 
 		return SearchResult{
 			hits:        []SearchHit{}
 			matched:     0
+			evaluated:   0
+			exact_count: true
 			rev:         rev
 			initialized: true
 		}
@@ -932,6 +934,8 @@ fn (d &FullTextData) finalize_eval_result(ctx &bctx.Context, mut er EvalResult, 
 	return SearchResult{
 		hits:        hits
 		matched:     total_matched
+		evaluated:   n
+		exact_count: true
 		rev:         rev
 		initialized: true
 	}
@@ -946,6 +950,24 @@ fn (d &FullTextData) search_query_data(ctx &bctx.Context, q &Query, opts SearchO
 	if q.nodes.len > d.query_limits.max_nodes || q.depth() > d.query_limits.max_depth
 		|| q.text_buf.len > d.query_limits.max_text_bytes {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'query exceeds index query_limits')
+	}
+	if opts.count_mode == .top_k_upper_bound && d.ranker.params.idf_mode == .lucene_non_negative {
+		mut or_tids := []int{cap: q.nodes.len}
+		unsafe { or_tids.flags.set(.noslices) }
+		is_pure_or := d.try_extract_pure_or_terms(q, q.root, mut or_tids) or {
+			unsafe { or_tids.free() }
+			return err
+		}
+		if is_pure_or != 0 {
+			res := d.search_bmw_disjunctive(ctx, or_tids, unsafe { nil }, false, opts,
+				rev) or {
+				unsafe { or_tids.free() }
+				return err
+			}
+			unsafe { or_tids.free() }
+			return res
+		}
+		unsafe { or_tids.free() }
 	}
 	mut er := d.eval_node(ctx, q, q.root)!
 	defer {
@@ -972,6 +994,8 @@ fn (d &FullTextData) search_text_impl(ctx &bctx.Context, raw_query string, mode 
 		return SearchResult{
 			hits:        []SearchHit{}
 			matched:     0
+			evaluated:   0
+			exact_count: true
 			rev:         rev
 			initialized: true
 		}
@@ -991,6 +1015,8 @@ fn (d &FullTextData) search_text_impl(ctx &bctx.Context, raw_query string, mode 
 				return SearchResult{
 					hits:        []SearchHit{}
 					matched:     0
+					evaluated:   0
+					exact_count: true
 					rev:         rev
 					initialized: true
 				}
@@ -1005,9 +1031,18 @@ fn (d &FullTextData) search_text_impl(ctx &bctx.Context, raw_query string, mode 
 		return SearchResult{
 			hits:        []SearchHit{}
 			matched:     0
+			evaluated:   0
+			exact_count: true
 			rev:         rev
 			initialized: true
 		}
+	}
+
+	if mode == .any_term && opts.count_mode == .top_k_upper_bound
+		&& d.ranker.params.idf_mode == .lucene_non_negative
+		&& unique_tids.len <= bmw_max_query_terms {
+		return d.search_bmw_disjunctive(ctx, unique_tids, allow_ids, use_filter, opts,
+			rev)
 	}
 
 	mut cand_bm := bitset.Bitmap{}
@@ -1034,6 +1069,8 @@ fn (d &FullTextData) search_text_impl(ctx &bctx.Context, raw_query string, mode 
 		return SearchResult{
 			hits:        []SearchHit{}
 			matched:     0
+			evaluated:   0
+			exact_count: true
 			rev:         rev
 			initialized: true
 		}

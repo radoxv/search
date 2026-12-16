@@ -6,6 +6,7 @@ import codec
 import collections.bitset
 import kernels.random
 import math
+import search.vector
 import storage
 
 fn make_pq_cfg(dim int, sub int, k_sub int, budget u64) PqConfig {
@@ -901,4 +902,361 @@ fn test_pq_max_u32_id_roundtrip() ! {
 	assert q2.contains(max_id)
 	rm := q2.remove(max_id)!
 	assert rm.removed && !q2.contains(max_id)
+}
+
+fn rabitq_test_bm_add(mut bm bitset.Bitmap, id u32) {
+	if _ := bm.add(id) {
+	} else {
+		errors.destroy_error(err)
+	}
+}
+
+fn make_rabitq_cfg(dim int, rerank RerankPolicy, budget u64) RabitqConfig {
+	return RabitqConfig{
+		dim:                 dim
+		metric:              .l2_squared
+		fp_mode:             .approx
+		normalize:           .raw
+		zero_norm:           .reject
+		tie_break:           .id_asc
+		rerank:              rerank
+		max_vectors:         512
+		max_containers:      16
+		memory_budget_bytes: budget
+		seed:                random.seed_from_u64(42)
+		rng_algo:            .pcg32_v1
+		checksum:            .crc32c
+	}
+}
+
+fn test_rabitq_lifecycle_validation_and_exact_rerank() ! {
+	bg := bctx.background()
+	if mut bad := new_rabitq_index(make_rabitq_cfg(16, .unset, 65536)) {
+		bad.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_config)
+	}
+
+	cfg_rr := make_rabitq_cfg(64, .exact_rerank, 4194304)
+	mut rb := new_rabitq_index(cfg_rr)!
+	assert rb.is_valid() && !rb.is_trained() && rb.dim() == 64
+	mut one := []f64{len: 64, cap: 64, init: 1.0}
+	defer {
+		unsafe { one.free() }
+	}
+	if _ := rb.add(1, one) {
+		assert false
+	} else {
+		expect_err_code(err, err_not_trained)
+	}
+	if mut r := rb.nearest(&bg, one, 5, RabitqSearchOptions{ rerank_k: 10 }) {
+		r.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_not_trained)
+	}
+
+	dim := 64
+	n_vecs := 240
+	mut rng := random.seeded(random.seed_from_u64(777), .pcg32_v1)!
+	mut centers := []f64{len: 8 * dim, cap: 8 * dim}
+	mut data := []f64{len: n_vecs * dim, cap: n_vecs * dim}
+	defer {
+		unsafe {
+			centers.free()
+			data.free()
+		}
+	}
+	for i in 0 .. 8 * dim {
+		centers[i] = rng.uniform_f64(-2.0, 2.0)!
+	}
+	for i in 0 .. n_vecs {
+		c := i % 8
+		for j in 0 .. dim {
+			data[i * dim + j] = centers[c * dim + j] + rng.uniform_f64(-0.3, 0.3)!
+		}
+	}
+
+	rep := rb.train(&bg, data)!
+	assert rb.is_trained() && rep.samples_used == n_vecs && rep.padded_dim == 64
+	assert rep.mean_alignment > 0.5 && rep.mean_alignment <= 1.0
+
+	if _ := rb.train(&bg, data) {
+		assert false
+	} else {
+		expect_err_code(err, err_already_trained)
+	}
+
+	if mut r := rb.nearest(&bg, one, 5, RabitqSearchOptions{ rerank_k: 4 }) {
+		r.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_options)
+	}
+
+	mut flat := vector.new_flat_index(vector.FlatConfig{
+		dim:                 dim
+		metric:              .l2_squared
+		fp_mode:             .approx
+		normalize:           .raw
+		zero_norm:           .reject
+		tie_break:           .id_asc
+		max_vectors:         512
+		max_containers:      16
+		memory_budget_bytes: 4194304
+		checksum:            .crc32c
+	})!
+	cfg_codes := make_rabitq_cfg(dim, .none_rerank, 4194304)
+	mut rb_codes := new_rabitq_index(cfg_codes)!
+	_ = rb_codes.train(&bg, data)!
+
+	if mut r := rb_codes.nearest(&bg, one, 5, RabitqSearchOptions{ rerank_k: 10 }) {
+		r.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_options)
+	}
+
+	for i in 0 .. n_vecs {
+		v := unsafe { data[i * dim..(i + 1) * dim] }
+		flat.add(vector.VectorId(i + 1), v)!
+		rb.add(vector.VectorId(i + 1), v)!
+		rb_codes.add(vector.VectorId(i + 1), v)!
+	}
+	assert rb.len() == n_vecs && rb_codes.len() == n_vecs
+	assert rb_codes.stats().memory_used_bytes * u64(8) < rb.stats().memory_used_bytes
+
+	mut rec_rr := 0.0
+	for qi in 0 .. 16 {
+		qv := unsafe { data[qi * dim..(qi + 1) * dim] }
+		mut rf := flat.nearest(&bg, qv, 10)!
+		mut rrr := rb.nearest(&bg, qv, 10, RabitqSearchOptions{ rerank_k: 40 })!
+		rec_rr += vector.recall_at_k(rrr.neighbors_view(), rf.neighbors_view(), 10)!
+		rf.destroy()
+		rrr.destroy()
+	}
+	assert rec_rr / 16.0 >= 0.90
+
+	mut allow := bitset.new_bitmap(bitset.BitmapConfig{ max_containers: 8 })!
+	for id := 2; id <= 60; id += 2 {
+		rabitq_test_bm_add(mut allow, u32(id))
+	}
+	q0 := unsafe { data[0..dim] }
+	mut r_filt := rb.nearest_filtered(&bg, q0, 5, &allow, RabitqSearchOptions{ rerank_k: 20 })!
+	assert r_filt.len() == 5
+	for nb in r_filt.neighbors_view() {
+		assert allow.contains(u32(nb.id))
+	}
+	r_filt.destroy()
+	allow.destroy()
+
+	rm := rb.remove(2)!
+	assert rm.removed && !rb.contains(2) && rb.len() == n_vecs - 1
+
+	mut st := storage.open_memory(storage.StoreConfig{
+		page_size:             4096
+		max_pages:             256
+		max_wal_record_bytes:  262144
+		max_wal_bytes:         524288
+		max_keys:              64
+		max_versions_per_key:  16
+		max_active_snapshots:  8
+		max_active_txs:        8
+		max_savepoints_per_tx: 4
+		max_key_bytes:         64
+		max_value_bytes:       262144
+		max_scan_rows:         64
+		durability:            .memory_only
+		checksum:              .crc32c
+		recovery:              .truncate_corrupt_tail
+		conflict_policy:       .first_committer_wins
+		zero_on_free:          true
+	})!
+	key := [u8(`r`), `b`, `q`]
+	defer {
+		unsafe { key.free() }
+	}
+	_ = rb.save_to_store(&bg, mut st, key, .memory_only)!
+	mut rb2 := load_rabitq_from_store(&bg, mut st, key, cfg_rr)!
+	assert rb2.len() == rb.len() && rb2.is_trained() && !rb2.contains(2)
+	mut r1 := rb.nearest(&bg, q0, 5, RabitqSearchOptions{ rerank_k: 20 })!
+	mut r2 := rb2.nearest(&bg, q0, 5, RabitqSearchOptions{ rerank_k: 20 })!
+	assert r1.plan_used() == .quantized_reranked && r2.plan_used() == .quantized_reranked
+	for i in 0 .. 5 {
+		assert r1.at(i)!.id == r2.at(i)!.id
+		assert math.f64_bits(r1.at(i)!.distance) == math.f64_bits(r2.at(i)!.distance)
+	}
+	r1.destroy()
+	r2.destroy()
+	mut r_codes_plan := rb_codes.nearest(&bg, q0, 5, RabitqSearchOptions{ rerank_k: 0 })!
+	assert r_codes_plan.plan_used() == .quantized_approx
+	r_codes_plan.destroy()
+	rb2.destroy()
+	st.destroy()
+
+	mut raw := rb.encode_bytes()!
+	defer {
+		unsafe { raw.free() }
+	}
+	// Literal seed.hi high-bit mismatch must fail closed (Adv m2)!
+	bad_hi_cfg := RabitqConfig{
+		...cfg_rr
+		seed: random.Seed{
+			lo: cfg_rr.seed.lo
+			hi: cfg_rr.seed.hi ^ (u64(1) << 63)
+		}
+	}
+	if mut bad := decode_rabitq_bytes(raw, bad_hi_cfg) {
+		bad.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_corrupt)
+	}
+	bad_seed_cfg := RabitqConfig{
+		...cfg_rr
+		seed: random.seed_from_u64(9999)
+	}
+	if mut bad := decode_rabitq_bytes(raw, bad_seed_cfg) {
+		bad.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_corrupt)
+	}
+	raw[raw.len - 1] ^= u8(0x55)
+	if mut bad := decode_rabitq_bytes(raw, cfg_rr) {
+		bad.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_corrupt)
+	}
+	rb_codes.destroy()
+	flat.destroy()
+	rb.destroy()
+}
+
+fn test_rabitq_extreme_magnitudes_metrics_upsert_and_semantic_srbq_tamper() ! {
+	bg := bctx.background()
+	// M3: [1e200] squared-norm overflow rejected fail-closed; [1e-200] handled cleanly!
+	cfg1 := make_rabitq_cfg(4, .none_rerank, 65536)
+	mut rb1 := new_rabitq_index(cfg1)!
+	zero4 := [0.0, 0.0, 0.0, 0.0]
+	huge4 := [1e200, 0.0, 0.0, 0.0]
+	tiny4 := [1e-200, 0.0, 0.0, 0.0]
+	norm4 := [1.0, 2.0, 3.0, 4.0]
+	defer {
+		unsafe {
+			zero4.free()
+			huge4.free()
+			tiny4.free()
+			norm4.free()
+		}
+	}
+	_ = rb1.train(&bg, zero4)!
+	if _ := rb1.add(1, huge4) {
+		assert false
+	} else {
+		expect_err_code(err, err_nan_or_inf)
+	}
+	assert rb1.len() == 0
+	rb1.add(1, tiny4)!
+	rb1.upsert(1, norm4)!
+	assert rb1.len() == 1
+	// Valid-CRC semantic tamper tests (Adv M6): non-zero unused padding bit (d_pad=16) & bad signed_pop.
+	raw_ok := rb1.encode_bytes()!
+	defer {
+		unsafe { raw_ok.free() }
+	}
+	lim := pq_codec_limits(u64(raw_ok.len))
+	fr, _ := codec.decode_frame(raw_ok, .crc32c, lim)!
+	mut bad_pad := []u8{len: fr.payload.len, cap: fr.payload.len}
+	mut bad_sp := []u8{len: fr.payload.len, cap: fr.payload.len}
+	defer {
+		unsafe {
+			bad_pad.free()
+			bad_sp.free()
+		}
+	}
+	for i in 0 .. fr.payload.len {
+		bad_pad[i] = fr.payload[i]
+		bad_sp[i] = fr.payload[i]
+	}
+	// Slot 0 starts at 54 + 4*8 = 86; code word is at 86 + 5 = 91 (upper bits 16..63 must be 0).
+	bad_pad[91 + 7] |= u8(0x80)
+	reframed_pad := wrap_pq_frame(bad_pad)!
+	defer {
+		unsafe { reframed_pad.free() }
+	}
+	if mut b := decode_rabitq_bytes(reframed_pad, cfg1) {
+		b.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_corrupt)
+	}
+	// Forge signed_pop (at 86 + 5 + 8 + 16 = 115) to 999.0 with valid CRC.
+	put_u64_le(mut bad_sp, 115, math.f64_bits(999.0))
+	reframed_sp := wrap_pq_frame(bad_sp)!
+	defer {
+		unsafe { reframed_sp.free() }
+	}
+	if mut b := decode_rabitq_bytes(reframed_sp, cfg1) {
+		b.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_corrupt)
+	}
+	rb1.destroy()
+
+	// Cosine with zero_norm: .max_distance + dot_product + l2 metrics coverage (Rev M7).
+	cos_cfg := RabitqConfig{
+		...cfg1
+		metric:    .cosine
+		normalize: .l2_normalize
+		zero_norm: .max_distance
+		rerank:    .exact_rerank
+	}
+	mut rb_cos := new_rabitq_index(cos_cfg)!
+	cos_samples := [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+	v_x := [1.0, 0.0, 0.0, 0.0]
+	defer {
+		unsafe {
+			cos_samples.free()
+			v_x.free()
+		}
+	}
+	_ = rb_cos.train(&bg, cos_samples)!
+	rb_cos.add(1, v_x)!
+	rb_cos.add(2, zero4)!
+	mut rc := rb_cos.nearest(&bg, v_x, 2, RabitqSearchOptions{ rerank_k: 2 })!
+	assert rc.len() == 2 && rc.at(0)!.id == 1 && rc.at(1)!.id == 2 && rc.at(1)!.distance == 2.0
+	rc.destroy()
+	rb_cos.destroy()
+
+	dot_cfg := RabitqConfig{
+		...cfg1
+		metric: .dot_product
+		rerank: .exact_rerank
+	}
+	mut rb_dot := new_rabitq_index(dot_cfg)!
+	_ = rb_dot.train(&bg, cos_samples)!
+	rb_dot.add(1, v_x)!
+	rb_dot.add(2, norm4)!
+	mut rdot := rb_dot.nearest(&bg, norm4, 2, RabitqSearchOptions{ rerank_k: 2 })!
+	assert rdot.len() == 2 && rdot.at(0)!.id == 2
+	rdot.destroy()
+	rb_dot.destroy()
+
+	l2_cfg := RabitqConfig{
+		...cfg1
+		metric: .l2
+		rerank: .exact_rerank
+	}
+	mut rb_l2 := new_rabitq_index(l2_cfg)!
+	_ = rb_l2.train(&bg, cos_samples)!
+	rb_l2.add(1, v_x)!
+	rb_l2.add(2, norm4)!
+	mut rl2 := rb_l2.nearest(&bg, v_x, 2, RabitqSearchOptions{ rerank_k: 2 })!
+	assert rl2.len() == 2 && rl2.at(0)!.id == 1 && rl2.at(0)!.distance == 0.0
+	rl2.destroy()
+	rb_l2.destroy()
 }

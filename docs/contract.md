@@ -6,7 +6,7 @@ contracts (pins in `tools/drift/cli-version` and `tools/drift/revision`).
 approved contracts. Approval of `.drift/config.toml` and all 6 contracts
 remains strictly owner-controlled (`drift approve`).
 
-## Contract Plan (6 Modules / 69 Cases)
+## Contract Plan (6 Modules / 79 Cases)
 
 All 6 contracts use the typed `search-api@1` profile
 (`.drift/profiles/search-api@1.toml`), where:
@@ -25,13 +25,13 @@ All 6 contracts use the typed `search-api@1` profile
 | Contract file | Module | Code binding | Cases |
 | --- | --- | --- | ---: |
 | `.drift/contracts/search-analyzer.toml` | `search.analyzer` | `analyzer/*.v` | 12 |
-| `.drift/contracts/search-fulltext.toml` | `search.fulltext` | `fulltext/*.v` | 15 |
-| `.drift/contracts/search-fuzzy.toml` | `search.fuzzy` | `fuzzy/*.v` | 10 |
-| `.drift/contracts/search-vector.toml` | `search.vector` | `vector/*.v` | 12 |
-| `.drift/contracts/search-quantize.toml` | `search.quantize` | `quantize/*.v` | 10 |
+| `.drift/contracts/search-fulltext.toml` | `search.fulltext` | `fulltext/*.v` | 17 |
+| `.drift/contracts/search-fuzzy.toml` | `search.fuzzy` | `fuzzy/*.v` | 14 |
+| `.drift/contracts/search-vector.toml` | `search.vector` | `vector/*.v` | 14 |
+| `.drift/contracts/search-quantize.toml` | `search.quantize` | `quantize/*.v` | 12 |
 | `.drift/contracts/search-core.toml` | `search` | `*.v` | 10 |
 
-## Case Scenario & Slot Mapping Registry (69 Cases)
+## Case Scenario & Slot Mapping Registry (79 Cases)
 
 ### `search-analyzer` (12 cases)
 
@@ -48,7 +48,7 @@ All 6 contracts use the typed `search-api@1` profile
 - **`analyzer-unicode-profile-u18-nfkc-and-combining-freeze`:** under `.u18_0` NFKC decomposes `U+A7F1` to `'s'` (`items = ["gas"]`, `bool_output = true`) and enforces UCD combining-mark limits on `U+05C8` (`110104`, `limit_exceeded`), while `.u16_0` preserves frozen legacy behavior (`bool_secondary = true`) and `.unset` fails `int_secondary = 110101`.
 - **`analyzer-fingerprint-for-profile-and-table-hash`:** `fingerprint_for(.u16_0)` matches legacy `fingerprint()` and differs from `fingerprint_for(.u18_0)` (`bool_output = true`), UCD table hashes differ (`bool_secondary = true`), and `.unset` fails `int_secondary = 110101`.
 
-### `search-fulltext` (15 cases)
+### `search-fulltext` (17 cases)
 
 - **`fulltext-add-and-bm25-ranking-order`:** index 3 documents (`doc 1`: `"temperature temperature"`, `dl = 2`; `doc 2`: `"temperature sensor ambient log"`, `dl = 4`; `doc 3`: `"humidity valve"`, `dl = 2`, so `N = 3, avgdl = 8/3, df = 2`, `k1 = 1.2, b = 0.75`, `.lucene_non_negative`); `search_text("temperature", .all_terms)` returns `items = ["1", "2"]`, `int_output = 2`, `bool_output = true`, and `text_output` records exact 4-decimal BM25 scores (`"0.6951,0.3902"`, verified against independent exact formula so a TF-only scorer cannot pass!).
 - **`fulltext-bm25-deterministic-tie-break`:** two identical-body documents (`id = 5`, `id = 2`) yield equal BM25 scores; `.doc_id_asc` returns `items = ["2", "5"]` and `.doc_id_desc` returns `text_output = "5,2"` (`bool_output = true`).
@@ -65,8 +65,10 @@ All 6 contracts use the typed `search-api@1` profile
 - **`fulltext-unicode-profile-sfts-compat-and-mismatch`:** `.u16_0` emits SFTS v1 and `.u18_0` emits SFTS v2 (`bool_output = true`, `items = ["1"]`); cross-profile reload (`.u16_0` <-> `.u18_0`) and query-time `search_text_with_profile` mismatch all fail closed with `110211` (`conflict`, `bool_secondary = true`).
 - **`fulltext-shadow-migration-plan-and-cutover`:** `plan_shadow_migration` declares `sfts_contains_raw_documents == false`, `requires_raw_document_source == true`, `requires_mutation_journal == true` (`bool_output = true`); tight storage quota fails `int_output = 110208`; `ShadowBuilder` backfills raw docs, replays monotonic `.upsert`/`.remove` journal entries, rejects unquiesced cutover with `int_secondary = 110217`, and switches cleanly to `.u18_0` (`int_tertiary = 3`, `items = ["1"]`, `bool_secondary = true`).
 - **`fulltext-phrase-skip-intersection-parity`:** shortest-list-first galloping positional intersection matches rare-last (`items = ["3", "1"]` by BM25 length normalization, `int_output = 2`) and rare-middle (`int_secondary = 1`, `bool_output = true`) phrases bit-identically.
+- **`fulltext-bmw-bit-exact-topk-and-upper-bound`:** opt-in `CountMode.top_k_upper_bound` executes Block-Max WAND over 320 docs returning bit-exact BM25 scores/IDs (`items = ["150", "290"]`, `int_output = 5`, `bool_output = true`) while evaluating fewer documents than `.exact_total` with `total_matched() >= exact_total_matched` (`bool_secondary = true`).
+- **`fulltext-bmw-robertson-negative-idf-safe-fallback`:** under `.robertson_classic` where `df > N/2` yields negative IDF, `.top_k_upper_bound` safely falls back to exact evaluation with bit-exact parity (`bool_output = true`, `bool_secondary = true`, `int_output = 5`).
 
-### `search-fuzzy` (10 cases)
+### `search-fuzzy` (14 cases)
 
 - **`fuzzy-bytes-exact-and-dynamic-topk-oracle`:** `.bytes` dynamic-threshold scan ranks exact top-2 (`items = ["1", "2"]`, `int_output = 2`) and tightens `final_threshold()` to `1` (`int_secondary = 1`, `bool_output = true`).
 - **`fuzzy-codepoints-utf8-multibyte-exact`:** `.codepoints` matches `"Café"` vs `"cafe"` at distance 1 (`int_output = 1`, `items = ["1"]`) where `.bytes` requires distance 2 (`int_secondary = 0`, `bool_output = true`).
@@ -78,8 +80,12 @@ All 6 contracts use the typed `search-api@1` profile
 - **`fuzzy-unset-policy-and-invalid-config-rejected`:** `.unset` `UnitKind`, `UnicodeProfile`, and `TieBreakPolicy` all fail `110501` (`invalid_input`).
 - **`fuzzy-invalid-utf8-empty-and-multi-token-rejected`:** malformed UTF-8 fails `110509` (`invalid_input`), empty and multi-token inputs fail `110507`.
 - **`fuzzy-zero-value-closed-and-canceled-ctx-rejected`:** zero-value `Index{}` fails `110502`, `TermId(0)` fails `int_output = 110504`, closed handle fails `int_secondary = 110503`, and canceled `bctx.Context` fails `int_tertiary = 110510`.
+- **`fuzzy-trie-automaton-exact-and-truncated-budget`:** `TrieIndex` returns exact `k<=2` hits (`items = ["1", "2", "3"]`, `bool_output = true`), reports `is_truncated() == true` when `max_states = 1` (`bool_secondary = true`), and rejects `max_distance = 3` (`int_output = 110507`).
+- **`fuzzy-qgram-short-terms-repeated-grams-zero-fn`:** `QGramIndex` rejects invalid `q = 1` (`int_output = 110501`), matches repeated-gram `"aaaaa"`/`"aabaa"` (`items = ["4", "5"]`, `bool_output = true`), and falls back on short `"a"`/`"ab"` with 0 false negatives (`int_secondary = 2`, `bool_secondary = true`).
+- **`fuzzy-symspell-deletes-exact-and-bounds`:** `DeleteIndex` with `prefix_length = 6, max_edit_distance = 2` matches long `"instrumentatxon"` -> `"instrumentation"` (`items = ["1"]`, `int_secondary = 1`, `bool_output = true`) and rejects `max_distance = 3` (`int_output = 110507`).
+- **`fuzzy-bktree-metric-exact-and-osa-rejected`:** `BkTreeIndex` rejects `.unset` (`int_output = 110501`) and non-metric `.damerau_osa` (`110513`, `unsupported`), and matches exact `.levenshtein` hits (`items = ["1", "2", "4"]`, `bool_output = true`).
 
-### `search-vector` (12 cases)
+### `search-vector` (14 cases)
 
 - **`vector-metric-l2-cosine-dot-exact`:** compute `.l2` (`[3, 4]` vs `[0, 0]` == `5.0`), `.l2_squared` (`25.0`), `.cosine` (orthogonal == `1.0`, antipodal == `2.0`), and `.dot_product` (`-dot == -11.0`) -> `ok = true`, `bool_output = true`, `int_output = 5`.
 - **`vector-cosine-zero-norm-policies`:** `.cosine` with `[0.0, 0.0]` under `.max_distance` yields exact `2.0` (`bool_output = true`), while under `.reject` fails `110309` (`invalid_input`).
@@ -93,8 +99,10 @@ All 6 contracts use the typed `search-api@1` profile
 - **`vector-memory-budget-enforced-atomic`:** tight `memory_budget_bytes` rejects excess `add` with `110310` (`limit_exceeded`) leaving `len()` unchanged (`bool_output = true`).
 - **`vector-hnsw-store-roundtrip-and-corrupt-rejected`:** save `HnswIndex` to `storage.Store` and reload -> identical top-5 neighbors (`bool_output = true`); flipping 1 byte in `encode_bytes()` fails `110312` (`corrupt`).
 - **`vector-zero-value-unset-ef-and-canceled-ctx-rejected`:** zero-value `FlatIndex{}` fails `110302` (`invalid_input`), `.unset` config fails `int_output = 110301`, `ef_search < k` fails `int_secondary = 110311`, and canceled `bctx.Context` fails `int_tertiary = 110313`.
+- **`vector-flat-batched-nearest-bit-exact-and-prevalidate`:** `FlatIndex.nearest_batch` rejects `NaN` (`110308`) and zero-norm (`int_output = 110309`) BEFORE empty short-circuit, and matches single `nearest` and `nearest_filtered` bit-for-bit across `int_secondary = 8` queries (`bool_output = true`, `bool_secondary = true`).
+- **`vector-hnsw-adaptive-filtered-selector-and-exact-parity`:** `HnswIndex.nearest_filtered` under `.adaptive` selects `.exact_flat` on sparse filters with bit-exact `FlatIndex` parity (`bool_output = true`, `int_secondary = 5`), `.hnsw_graph` on dense filters (`bool_secondary = true`), and rejects negative `exact_filter_threshold` (`int_output = 110311`).
 
-### `search-quantize` (10 cases)
+### `search-quantize` (12 cases)
 
 - **`pq-untrained-add-and-nearest-rejected`:** calling `add` before `train` fails `110404` (`conflict`) and `nearest` before `train` fails `int_output = 110404`.
 - **`pq-train-insufficient-samples-atomic`:** calling `train` with fewer flat samples than `centroids_per_subspace` fails `110406` (`invalid_input`) leaving `is_trained() == false` (`bool_output = false`).
@@ -106,6 +114,8 @@ All 6 contracts use the typed `search-api@1` profile
 - **`pq-memory-budget-and-duplicate-id-atomic`:** duplicate `add(1, ...)` fails `110408` (`conflict`) and tight `memory_budget_bytes` fails `int_output = 110413` (`limit_exceeded`) leaving `len()` unchanged (`bool_output = true`).
 - **`pq-store-roundtrip-and-corrupt-rejected`:** save trained `QuantizedIndex` to `storage.Store` and reload -> identical codes and top-5 neighbors (`bool_output = true`); flipping 1 byte in `encode_bytes()` fails `110415` (`corrupt`).
 - **`pq-zero-value-and-canceled-ctx-rejected`:** zero-value `QuantizedIndex{}` fails `110402` (`invalid_input`) and canceled `bctx.Context` on `train`/`nearest` fails `int_output = 110416` (`canceled`).
+- **`quantize-rabitq-train-recall-and-exact-rerank`:** `RabitqIndex` rejects untrained `add` (`int_output = 110404`) and `rerank_k < k` (`int_secondary = 110414`), achieves `recall@10 >= 0.90` against `FlatIndex` with exact top-M reranking (`bool_output = true`), and enforces Roaring filters and removal (`bool_secondary = true`).
+- **`quantize-rabitq-srbq-store-roundtrip-and-corrupt-rejected`:** `RabitqIndex` `SRBQ` `save_to_store`/`load_rabitq_from_store` reproduces bit-exact neighbors (`bool_output = true`), rejects rotation seed mismatch (`int_output = 110415`), and rejects CRC32C bit-flip corruption (`110415`, `corrupt`).
 
 ### `search-core` (10 cases)
 

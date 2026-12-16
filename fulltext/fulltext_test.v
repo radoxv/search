@@ -1495,3 +1495,229 @@ fn test_shadow_migration_contract_quota_catchup_and_cutover() ! {
 	sb_abort.destroy()
 	assert live_u16.doc_count() == 2
 }
+
+fn test_bmw_count_mode_bit_exact_and_robertson_fallback() ! {
+	bg := bctx.background()
+	mut cfg := make_ft_cfg(.term_freq_only, .doc_id_asc, 8388608, []string{})
+	cfg = IndexConfig{
+		...cfg
+		max_docs:  1024
+		max_terms: 1024
+	}
+	mut idx := new_index(cfg)!
+	for d := 1; d <= 320; d++ {
+		body := if d == 150 || d == 290 {
+			'alpha alpha alpha alpha beta beta beta gamma'
+		} else if d % 3 == 0 {
+			'alpha gamma delta epsilon zeta eta theta'
+		} else if d % 2 == 0 {
+			'beta delta epsilon zeta eta theta iota'
+		} else {
+			'alpha beta delta epsilon zeta eta theta iota kappa'
+		}
+		idx.add(Document{ id: DocId(d), body: body })!
+	}
+	idx.upsert(Document{ id: 50, body: 'alpha alpha beta gamma' })!
+	_ = idx.remove(150)!
+	idx.add(Document{ id: 150, body: 'alpha alpha alpha alpha beta beta beta gamma' })!
+
+	opts_ex := SearchOptions{
+		top_k:     5
+		threshold: .none_threshold
+	}
+	opts_bm := SearchOptions{
+		top_k:      5
+		threshold:  .none_threshold
+		count_mode: .top_k_upper_bound
+	}
+	mut r_ex := idx.search_text(&bg, 'alpha beta gamma', .any_term, opts_ex)!
+	mut r_bm := idx.search_text(&bg, 'alpha beta gamma', .any_term, opts_bm)!
+	assert r_ex.is_total_matched_exact()
+	assert !r_bm.is_total_matched_exact()
+	assert r_bm.total_matched() >= r_ex.total_matched()
+	assert r_bm.docs_evaluated() < r_ex.docs_evaluated()
+	assert r_ex.len() == r_bm.len() && r_ex.len() == 5
+	for i in 0 .. r_ex.len() {
+		he := r_ex.at(i)!
+		hb := r_bm.at(i)!
+		assert he.doc_id == hb.doc_id
+		assert he.matched_terms == hb.matched_terms
+		assert math.f64_bits(he.score) == math.f64_bits(hb.score)
+	}
+	r_ex.destroy()
+	r_bm.destroy()
+
+	mut allow := bitset.new_bitmap(bitset.BitmapConfig{ max_containers: 8 })!
+	for d := 1; d <= 320; d += 2 {
+		bitmap_add_u32(mut allow, u32(d))!
+	}
+	bitmap_add_u32(mut allow, 150)!
+	opts_min_ex := SearchOptions{
+		top_k:      5
+		threshold:  .min_score
+		min_score:  0.5
+		count_mode: .exact_total
+	}
+	opts_min_bm := SearchOptions{
+		top_k:      5
+		threshold:  .min_score
+		min_score:  0.5
+		count_mode: .top_k_upper_bound
+	}
+	mut rf_ex := idx.search_text_filtered(&bg, 'alpha beta gamma', .any_term, &allow,
+		opts_min_ex)!
+	mut rf_bm := idx.search_text_filtered(&bg, 'alpha beta gamma', .any_term, &allow,
+		opts_min_bm)!
+	assert rf_bm.total_matched() >= rf_ex.total_matched()
+	assert rf_ex.len() == rf_bm.len()
+	for i in 0 .. rf_ex.len() {
+		he := rf_ex.at(i)!
+		hb := rf_bm.at(i)!
+		assert he.doc_id == hb.doc_id && math.f64_bits(he.score) == math.f64_bits(hb.score)
+	}
+	rf_ex.destroy()
+	rf_bm.destroy()
+	allow.destroy()
+
+	lim := QueryLimits{
+		max_nodes:      16
+		max_depth:      8
+		max_text_bytes: 256
+	}
+	mut qa := term_query('alpha', lim)!
+	mut qb := term_query('beta', lim)!
+	mut qor := qa.or_query(&qb, lim)!
+	raw := idx.encode_bytes()!
+	mut dec := decode_bytes(raw, cfg)!
+	unsafe { raw.free() }
+	mut q_ex := dec.search(&bg, &qor, opts_ex)!
+	mut q_bm := dec.search(&bg, &qor, opts_bm)!
+	assert q_ex.len() == q_bm.len()
+	for i in 0 .. q_ex.len() {
+		assert q_ex.at(i)!.doc_id == q_bm.at(i)!.doc_id
+		assert math.f64_bits(q_ex.at(i)!.score) == math.f64_bits(q_bm.at(i)!.score)
+	}
+	q_ex.destroy()
+	q_bm.destroy()
+	dec.destroy()
+	qor.destroy()
+	qb.destroy()
+	qa.destroy()
+	idx.destroy()
+
+	rob_cfg := IndexConfig{
+		...cfg
+		bm25: Bm25Params{
+			k1:       1.2
+			b:        0.75
+			idf_mode: .robertson_classic
+		}
+	}
+	mut rob := new_index(rob_cfg)!
+	for d := 1; d <= 20; d++ {
+		body := if d <= 4 {
+			'common r0'
+		} else if d <= 8 {
+			'common r1'
+		} else if d <= 12 {
+			'common r2'
+		} else if d <= 16 {
+			'common r3'
+		} else {
+			'unique'
+		}
+		rob.add(Document{ id: DocId(d), body: body })!
+	}
+	mut rr_ex := rob.search_text(&bg, 'common r0', .any_term, opts_ex)!
+	mut rr_bm := rob.search_text(&bg, 'common r0', .any_term, opts_bm)!
+	assert rr_bm.is_total_matched_exact()
+	assert rr_ex.len() == rr_bm.len()
+	for i in 0 .. rr_ex.len() {
+		assert rr_ex.at(i)!.doc_id == rr_bm.at(i)!.doc_id
+		assert math.f64_bits(rr_ex.at(i)!.score) == math.f64_bits(rr_bm.at(i)!.score)
+	}
+	rr_ex.destroy()
+	rr_bm.destroy()
+	rob.destroy()
+}
+
+fn test_bmw_right_nested_or_bit_exact_and_large_k1() ! {
+	bg := bctx.background()
+	// B4 regression: large k1 = 1.7e308 must not overflow BMW denominator or falsely skip docs!
+	big_k1_cfg := IndexConfig{
+		...make_ft_cfg(.term_freq_only, .doc_id_asc, 1048576, []string{})
+		bm25: Bm25Params{
+			k1:       1.7e308
+			b:        1.0
+			idf_mode: .lucene_non_negative
+		}
+	}
+	mut idx_k1 := new_index(big_k1_cfg)!
+	idx_k1.add(Document{ id: 1, body: 'a b c' })!
+	idx_k1.add(Document{ id: 2, body: 'z' })!
+	mut rk_ex := idx_k1.search_text(&bg, 'a', .any_term, SearchOptions{
+		top_k:      5
+		threshold:  .min_score
+		min_score:  0.1
+		count_mode: .exact_total
+	})!
+	mut rk_bm := idx_k1.search_text(&bg, 'a', .any_term, SearchOptions{
+		top_k:      5
+		threshold:  .min_score
+		min_score:  0.1
+		count_mode: .top_k_upper_bound
+	})!
+	assert rk_ex.len() == 1 && rk_bm.len() == 1
+	assert rk_ex.at(0)!.doc_id == rk_bm.at(0)!.doc_id
+	assert math.f64_bits(rk_ex.at(0)!.score) == math.f64_bits(rk_bm.at(0)!.score)
+	rk_ex.destroy()
+	rk_bm.destroy()
+	idx_k1.destroy()
+
+	// B6 / Rev M3 regression: right-nested OR tree `a OR (b OR c)` must stay bit-exact!
+	rn_cfg := IndexConfig{
+		...make_ft_cfg(.term_freq_only, .doc_id_asc, 1048576, []string{})
+		bm25: Bm25Params{
+			k1:       0.0
+			b:        0.0
+			idf_mode: .lucene_non_negative
+		}
+	}
+	mut idx_rn := new_index(rn_cfg)!
+	idx_rn.add(Document{ id: 1, body: 'a b c' })!
+	idx_rn.add(Document{ id: 2, body: 'b c' })!
+	idx_rn.add(Document{ id: 3, body: 'c' })!
+	lim := QueryLimits{
+		max_nodes:      16
+		max_depth:      8
+		max_text_bytes: 128
+	}
+	mut qa := term_query('a', lim)!
+	mut qb := term_query('b', lim)!
+	mut qc := term_query('c', lim)!
+	mut qbc := qb.or_query(&qc, lim)!
+	mut q_right := qa.or_query(&qbc, lim)!
+	mut rr_ex := idx_rn.search(&bg, &q_right, SearchOptions{
+		top_k:      5
+		threshold:  .none_threshold
+		count_mode: .exact_total
+	})!
+	mut rr_bm := idx_rn.search(&bg, &q_right, SearchOptions{
+		top_k:      5
+		threshold:  .none_threshold
+		count_mode: .top_k_upper_bound
+	})!
+	assert rr_ex.len() == rr_bm.len() && rr_ex.len() == 3
+	for i in 0 .. 3 {
+		assert rr_ex.at(i)!.doc_id == rr_bm.at(i)!.doc_id
+		assert math.f64_bits(rr_ex.at(i)!.score) == math.f64_bits(rr_bm.at(i)!.score)
+	}
+	rr_ex.destroy()
+	rr_bm.destroy()
+	q_right.destroy()
+	qbc.destroy()
+	qc.destroy()
+	qb.destroy()
+	qa.destroy()
+	idx_rn.destroy()
+}

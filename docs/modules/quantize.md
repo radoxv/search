@@ -106,9 +106,42 @@ pub fn (q &QuantizedIndex) save_to_store(ctx &bctx.Context, mut st storage.Store
 pub fn load_from_store(ctx &bctx.Context, mut st storage.Store, key []u8, cfg PqConfig) !QuantizedIndex
 pub fn (mut q QuantizedIndex) close() !
 pub fn (mut q QuantizedIndex) destroy()
+
+// AC-67: RaBitQ randomized binary quantization (3-round FWHT + 4-bit POPCNT) + exact top-M rerank.
+pub const rabitq_magic = [u8(`S`), `R`, `B`, `Q`]!
+pub const rabitq_format_version = u16(1)
+pub enum RerankPolicy { unset, none_rerank, exact_rerank }
+pub struct RabitqConfig { ... }
+pub struct RabitqSearchOptions { pub: rerank_k int }
+pub struct RabitqTrainReport { pub: samples_used int; dim int; padded_dim int; mean_alignment f64 }
+pub struct RabitqStats { ... }
+pub struct RabitqIndex { ... }
+pub fn new_rabitq_index(cfg RabitqConfig) !RabitqIndex
+pub fn (mut r RabitqIndex) train(ctx &bctx.Context, samples []f64) !RabitqTrainReport
+pub fn (mut r RabitqIndex) add(id vector.VectorId, vec []f64) !
+pub fn (mut r RabitqIndex) upsert(id vector.VectorId, vec []f64) !
+pub fn (mut r RabitqIndex) remove(id vector.VectorId) !vector.RemoveResult
+pub fn (r &RabitqIndex) estimate_distance_for_id(query []f64, id vector.VectorId) !f64
+pub fn (r &RabitqIndex) nearest(ctx &bctx.Context, query []f64, k int, opts RabitqSearchOptions) !vector.SearchResult
+pub fn (r &RabitqIndex) nearest_filtered(ctx &bctx.Context, query []f64, k int, allow_ids &bitset.Bitmap, opts RabitqSearchOptions) !vector.SearchResult
+pub fn (r &RabitqIndex) encode_bytes() ![]u8
+pub fn decode_rabitq_bytes(raw []u8, cfg RabitqConfig) !RabitqIndex
+pub fn (r &RabitqIndex) save_to_store(ctx &bctx.Context, mut st storage.Store, key []u8, durability pages.DurabilityMode) !u64
+pub fn load_rabitq_from_store(ctx &bctx.Context, mut st storage.Store, key []u8, cfg RabitqConfig) !RabitqIndex
+pub fn (mut r RabitqIndex) close() !
+pub fn (mut r RabitqIndex) destroy()
 ```
 
 ## 4. Honest Metric & Accuracy Notes
+
+- `RabitqIndex` applies a deterministic 3-round seeded Rademacher-FWHT
+  orthogonal projection (`O(d log d)` with zero `linalg` dependency), quantizes
+  each centered vector to 1 bit per padded coordinate (`ceil(d_pad / 64)` `u64`
+  words), and scores candidates via 4-bit asymmetric bit-plane POPCNT. Under
+  `RerankPolicy.exact_rerank`, prepared `f64` vectors are retained and counted
+  honestly inside `memory_budget_bytes` to rerank the top-`rerank_k` shortlist
+  with exact `vector.Metric` distances. `SRBQ` snapshots bind the rotation seed
+  fingerprint and fail closed on mismatch or CRC32C corruption.
 
 - `train(ctx, samples []f64)` accepts a flat contiguous buffer of length
   `sample_count * dim` (avoiding nested `[][]f64` allocations under `-gc none`).

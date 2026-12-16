@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "search-quantize"
-intent = "Verify Product Quantization untrained fail-closed, insufficient-sample training atomicity, exact-centroid k-means++ training and encode_into/reconstruct_into round-trip, ADC recall@k against exact FlatIndex oracle, Roaring-filtered search and removal, subspace divisibility and centroid-count validation, dim/NaN/bad-code error atomicity, duplicate/memory-budget enforcement, SPQX storage.Store round-trip and corruption rejection, and zero-value/canceled-context fail-closed in search.quantize."
+intent = "Verify Product Quantization and RaBitQ randomized binary quantization (with optional exact top-M reranking) untrained fail-closed, training atomicity, exact-centroid k-means++ and FWHT alignment, ADC/RaBitQ recall@k against exact FlatIndex oracle, Roaring-filtered search and removal, subspace/config validation, dim/NaN/bad-code/rerank_k error atomicity, duplicate/memory-budget enforcement, SPQX and SRBQ storage.Store round-trip and corruption/seed-mismatch rejection, and zero-value/canceled-context fail-closed in search.quantize."
 
 [use]
 profile = "search-api@1"
@@ -118,6 +118,30 @@ then.ok = false
 then.error_code = "110402"
 then.category = "invalid_input"
 then.int_output = 110416
+
+[cases.quantize-rabitq-train-recall-and-exact-rerank]
+at = ["unit"]
+writes = []
+when.operation = "rabitq_train_and_rerank"
+when.int_input = 160
+when.int_arg = 64
+when.int_limit = 10
+then.ok = true
+then.error_code = ""
+then.int_output = 110404
+then.int_secondary = 110414
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.quantize-rabitq-srbq-store-roundtrip-and-corrupt-rejected]
+at = ["unit"]
+writes = []
+when.operation = "rabitq_srbq_roundtrip_corrupt"
+then.ok = false
+then.error_code = "110415"
+then.category = "corrupt"
+then.int_output = 110415
+then.bool_output = true
 
 [approval]
 behavior_ref = "dr2b:57b9f56bbad2"

@@ -43,6 +43,7 @@ explicit edit-distance symbol unit fixed prior to indexing:
 | `err_canceled` | `110510` | `.canceled` | `base.context.Context` canceled |
 | `err_deadline_exceeded` | `110511` | `.timeout` | `base.context.Context` deadline exceeded |
 | `err_invalid_context` | `110512` | `.invalid_input` | Uninitialized `base.context.Context` |
+| `err_unsupported_metric` | `110513` | `.unsupported` | Non-metric distance (e.g. `DistanceMetric.damerau_osa`) rejected by `BkTreeIndex` |
 
 ## 3. Public API Surface
 
@@ -114,14 +115,46 @@ pub fn (idx &Index) stats() IndexStats
 pub fn (idx &Index) search(ctx &bctx.Context, raw_query string, opts SearchOptions) !SearchResult
 pub fn (mut idx Index) close() !
 pub fn (mut idx Index) destroy()
+
+// AC-58: Parametric Levenshtein automaton (k <= 2) x compressed u32 symbol trie.
+pub const automaton_max_distance = 2
+pub struct AutomatonSearchOptions { pub: top_k int; max_distance int; max_states int }
+pub struct AutomatonSearchResult { ... } // is_truncated(), states_visited(), total_matched(), hits_view(), destroy()
+pub struct TrieIndex { ... }
+pub fn new_trie_index(cfg IndexConfig) !TrieIndex
+
+// AC-59: Padded multiplicity q-gram inverted index (2 <= q <= 6) + exact kernels.edit verification.
+pub const qgram_min_q = 2
+pub const qgram_max_q = 6
+pub struct QGramConfig { pub: base IndexConfig; q int }
+pub struct QGramIndex { ... }
+pub fn new_qgram_index(cfg QGramConfig) !QGramIndex
+
+// AC-60: Prefix-bounded hash-only SymSpell deletion index (1 <= max_edit_distance <= 2).
+pub const delete_max_edit_distance = 2
+pub const delete_max_prefix_length = 16
+pub struct DeleteConfig { pub: base IndexConfig; max_edit_distance int; prefix_length int }
+pub struct DeleteIndex { ... }
+pub fn new_delete_index(cfg DeleteConfig) !DeleteIndex
+
+// AC-61: Metric-space BK-Tree strictly rejecting non-metric .damerau_osa fail-closed.
+pub enum DistanceMetric { unset, levenshtein, damerau_osa }
+pub struct BkTreeConfig { pub: base IndexConfig; metric DistanceMetric }
+pub struct BkTreeIndex { ... }
+pub fn new_bktree_index(cfg BkTreeConfig) !BkTreeIndex
 ```
 
 ## 4. Honest Guarantees & Lifetimes
 
-- `search.fuzzy` returns **exact** top-k Levenshtein results matching an
-  exhaustive Wagner-Fischer DP scan with deterministic tie-breaking; dynamic
-  threshold tightening skips terms provably unable to enter the top-k without
-  approximating rankings.
+- `search.fuzzy` (`Index`, `TrieIndex` when `!is_truncated()`, `QGramIndex`,
+  `DeleteIndex`, and `BkTreeIndex`) returns **exact** top-k Levenshtein results
+  matching an exhaustive Wagner-Fischer DP scan with deterministic tie-breaking.
+- `TrieIndex` sets `is_truncated() == true` whenever `max_states` is reached
+  prior to exhausting the automaton search space; `QGramIndex` falls back to
+  length buckets whenever `max(|q|, |t|) + q - 1 - k*q <= 0` (0 false negatives
+  on short terms and repeated q-grams); `BkTreeIndex` rejects `.damerau_osa`
+  fail-closed with `err_unsupported_metric` (`110513`) because OSA violates the
+  triangle inequality.
 - Because pruned terms are not distance-evaluated, `SearchResult` reports
   `terms_scanned()`, `candidates_evaluated()`, and `final_threshold()` rather
   than claiming an exact count of all terms within `opts.max_distance`.

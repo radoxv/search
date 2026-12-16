@@ -4,9 +4,11 @@ import base.context as bctx
 import base.errors
 import codec
 import collections.bitset
+import kernels
 import kernels.random
 import math
 import storage
+import sync.stdatomic
 
 fn make_flat_cfg(dim int, metric MetricKind, tie TieBreakPolicy, budget u64) FlatConfig {
 	return FlatConfig{
@@ -971,4 +973,393 @@ fn test_closed_hnsw_clone_handle_and_max_u32_id() ! {
 	res_f.destroy()
 	rm_f := f.remove(max_id)!
 	assert rm_f.removed && !f.contains(max_id)
+}
+
+fn vec_test_bm_add(mut bm bitset.Bitmap, id u32) {
+	if _ := bm.add(id) {
+	} else {
+		errors.destroy_error(err)
+	}
+}
+
+fn test_flat_batched_nearest_bit_exact_and_prevalidation() ! {
+	ctx := bctx.background()
+	// Pre-validation MUST reject NaN/Inf, dim mismatch, and zero-norm BEFORE empty short-circuit!
+	empty_cos := FlatConfig{
+		dim:                 4
+		metric:              .cosine
+		fp_mode:             .approx
+		normalize:           .l2_normalize
+		zero_norm:           .reject
+		tie_break:           .id_asc
+		max_vectors:         16
+		max_containers:      8
+		memory_budget_bytes: 65536
+		checksum:            .crc32c
+	}
+	mut ef := new_flat_index(empty_cos)!
+	defer {
+		ef.destroy()
+	}
+	q_nan := [1.0, 0.0, 0.0, 0.0, math.nan(), 1.0, 0.0, 0.0]
+	q_zero := [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+	q_bad_dim := [1.0, 2.0, 3.0]
+	q_valid := [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+	defer {
+		unsafe {
+			q_nan.free()
+			q_zero.free()
+			q_bad_dim.free()
+			q_valid.free()
+		}
+	}
+	if mut r := ef.nearest_batch(&ctx, q_nan, 2, 3) {
+		r.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	if mut r := ef.nearest_batch(&ctx, q_zero, 2, 3) {
+		r.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_zero_norm
+		errors.destroy_error(err)
+	}
+	// Parity check (m1): raw cosine + .reject must ALSO reject zero query on empty index via single nearest()!
+	mut ef_raw := new_flat_index(FlatConfig{
+		...empty_cos
+		normalize: .raw
+	})!
+	defer {
+		ef_raw.destroy()
+	}
+	q_zero_single := [0.0, 0.0, 0.0, 0.0]
+	defer {
+		unsafe { q_zero_single.free() }
+	}
+	if mut rs0 := ef_raw.nearest(&ctx, q_zero_single, 3) {
+		rs0.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_zero_norm
+		errors.destroy_error(err)
+	}
+	if mut rb0 := ef_raw.nearest_batch(&ctx, q_zero, 2, 3) {
+		rb0.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_zero_norm
+		errors.destroy_error(err)
+	}
+	if mut r := ef.nearest_batch(&ctx, q_bad_dim, 1, 3) {
+		r.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_dim_mismatch
+		errors.destroy_error(err)
+	}
+	mut empty_res := ef.nearest_batch(&ctx, q_valid, 2, 3)!
+	assert empty_res.is_valid() && empty_res.query_count() == 2
+	assert empty_res.len_at(0)! == 0 && empty_res.len_at(1)! == 0
+	empty_res.destroy()
+	empty_res.destroy()
+
+	// Also reject NaN BEFORE empty filter bitmap short-circuit on non-empty index!
+	v_one := [1.0, 0.0, 0.0, 0.0]
+	defer {
+		unsafe { v_one.free() }
+	}
+	ef.add(1, v_one)!
+	mut empty_bm := bitset.new_bitmap(bitset.BitmapConfig{ max_containers: 8 })!
+	defer {
+		empty_bm.destroy()
+	}
+	if mut r := ef.nearest_batch_filtered(&ctx, q_nan, 2, 3, &empty_bm) {
+		r.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+
+	// Bit-exact parity across ALL 4 metrics, both FpModes, both TieBreakPolicies, filtered & unfiltered.
+	metrics := [MetricKind.l2_squared, .l2, .cosine, .dot_product]
+	fps := [kernels.FpMode.strict, .approx]
+	ties := [TieBreakPolicy.id_asc, .id_desc]
+	defer {
+		unsafe {
+			(&array(&metrics)).free()
+			(&array(&fps)).free()
+			(&array(&ties)).free()
+		}
+	}
+	dim := 8
+	n_vecs := 48
+	n_q := 10
+	mut rng := random.seeded(random.seed_from_u64(0xac64_0001), .pcg32_v1)!
+	mut db := []f64{len: n_vecs * dim, cap: n_vecs * dim}
+	mut qs := []f64{len: n_q * dim, cap: n_q * dim}
+	defer {
+		unsafe {
+			db.free()
+			qs.free()
+		}
+	}
+	for i in 0 .. n_vecs * dim {
+		db[i] = rng.uniform_f64(-2.0, 2.0)!
+	}
+	for i in 0 .. n_q * dim {
+		qs[i] = rng.uniform_f64(-2.0, 2.0)!
+	}
+	mut allow := bitset.new_bitmap(bitset.BitmapConfig{ max_containers: 8 })!
+	defer {
+		allow.destroy()
+	}
+	for id := 2; id <= n_vecs; id += 3 {
+		vec_test_bm_add(mut allow, u32(id))
+	}
+
+	for m in metrics {
+		for fp in fps {
+			for tie in ties {
+				norm := if m == .cosine {
+					NormalizeInputPolicy.l2_normalize
+				} else {
+					NormalizeInputPolicy.raw
+				}
+				mut idx := new_flat_index(FlatConfig{
+					dim:                 dim
+					metric:              m
+					fp_mode:             fp
+					normalize:           norm
+					zero_norm:           .reject
+					tie_break:           tie
+					max_vectors:         n_vecs + 8
+					max_containers:      8
+					memory_budget_bytes: 524288
+					checksum:            .crc32c
+				})!
+				for i in 0 .. n_vecs {
+					idx.add(VectorId(i + 1), unsafe { db[i * dim..(i + 1) * dim] })!
+				}
+				mut br := idx.nearest_batch(&ctx, qs, n_q, 6)!
+				mut bfr := idx.nearest_batch_filtered(&ctx, qs, n_q, 6, &allow)!
+				for qi in 0 .. n_q {
+					qslice := unsafe { qs[qi * dim..(qi + 1) * dim] }
+					mut sr := idx.nearest(&ctx, qslice, 6)!
+					mut sfr := idx.nearest_filtered(&ctx, qslice, 6, &allow)!
+					bv := br.neighbors_view_at(qi)!
+					sv := sr.neighbors_view()
+					assert bv.len == sv.len
+					for r in 0 .. sv.len {
+						assert bv[r].id == sv[r].id
+						assert math.f64_bits(bv[r].distance) == math.f64_bits(sv[r].distance)
+					}
+					bfv := bfr.neighbors_view_at(qi)!
+					sfv := sfr.neighbors_view()
+					assert bfv.len == sfv.len
+					for r in 0 .. sfv.len {
+						assert bfv[r].id == sfv[r].id
+						assert math.f64_bits(bfv[r].distance) == math.f64_bits(sfv[r].distance)
+					}
+					sr.destroy()
+					sfr.destroy()
+				}
+				br.destroy()
+				bfr.destroy()
+				idx.destroy()
+			}
+		}
+	}
+}
+
+struct HnswAdaptiveWorkerArgs {
+	hnsw   HnswIndex
+	dim    int
+	errors &i64
+}
+
+fn hnsw_adaptive_worker(args HnswAdaptiveWorkerArgs) {
+	mut h := args.hnsw
+	ctx := bctx.background()
+	mut bm := bitset.new_bitmap(bitset.BitmapConfig{ max_containers: 8 }) or {
+		errors.destroy_error(err)
+		_ = stdatomic.add_i64(args.errors, 1)
+		h.destroy()
+		return
+	}
+	for id := 1; id <= 15; id++ {
+		vec_test_bm_add(mut bm, u32(id))
+	}
+	q := [0.5, 0.5, 0.5, 0.5]
+	for _ in 0 .. 15 {
+		mut res := h.nearest_filtered(&ctx, q, 5, &bm, HnswSearchOptions{
+			ef_search:   16
+			filter_plan: .adaptive
+		}) or {
+			errors.destroy_error(err)
+			_ = stdatomic.add_i64(args.errors, 1)
+			continue
+		}
+		if res.len() != 5 || res.plan_used() != .exact_flat {
+			_ = stdatomic.add_i64(args.errors, 1)
+		}
+		res.destroy()
+	}
+	unsafe { q.free() }
+	bm.destroy()
+	h.destroy()
+}
+
+struct HnswAdaptiveTsanBox {
+mut:
+	errors i64
+}
+
+fn run_hnsw_adaptive_workers(a1 HnswAdaptiveWorkerArgs, a2 HnswAdaptiveWorkerArgs, a3 HnswAdaptiveWorkerArgs, a4 HnswAdaptiveWorkerArgs) {
+	t1 := spawn hnsw_adaptive_worker(a1)
+	t2 := spawn hnsw_adaptive_worker(a2)
+	t3 := spawn hnsw_adaptive_worker(a3)
+	t4 := spawn hnsw_adaptive_worker(a4)
+	t1.wait()
+	t2.wait()
+	t3.wait()
+	t4.wait()
+}
+
+fn test_hnsw_adaptive_filtered_selector_plans_and_tsan() ! {
+	ctx := bctx.background()
+	dim := 4
+	n_vecs := 180
+	mut flat := new_flat_index(FlatConfig{
+		dim:                 dim
+		metric:              .l2_squared
+		fp_mode:             .strict
+		normalize:           .raw
+		zero_norm:           .reject
+		tie_break:           .id_asc
+		max_vectors:         n_vecs + 16
+		max_containers:      16
+		memory_budget_bytes: 524288
+		checksum:            .crc32c
+	})!
+	mut hnsw := new_hnsw_index(HnswConfig{
+		dim:                 dim
+		metric:              .l2_squared
+		fp_mode:             .strict
+		normalize:           .raw
+		zero_norm:           .reject
+		tie_break:           .id_asc
+		neighbor_select:     .heuristic
+		m:                   8
+		ef_construction:     32
+		max_levels:          8
+		max_vectors:         n_vecs + 16
+		max_slots:           n_vecs + 32
+		max_containers:      16
+		memory_budget_bytes: 1048576
+		seed:                random.seed_from_u64(42)
+		rng_algo:            .pcg32_v1
+		checksum:            .crc32c
+	})!
+	mut rng := random.seeded(random.seed_from_u64(43), .pcg32_v1)!
+	mut v := []f64{len: dim, cap: dim}
+	defer {
+		unsafe { v.free() }
+	}
+	for id := 1; id <= n_vecs; id++ {
+		for j in 0 .. dim {
+			v[j] = rng.uniform_f64(-1.0, 1.0)!
+		}
+		flat.add(VectorId(id), v)!
+		hnsw.add(VectorId(id), v)!
+	}
+	for id := 1; id <= 10; id++ {
+		_ = flat.remove(VectorId(id))!
+		_ = hnsw.remove(VectorId(id))!
+	}
+
+	mut sparse_bm := bitset.new_bitmap(bitset.BitmapConfig{ max_containers: 8 })!
+	for id := 1; id <= 20; id++ {
+		vec_test_bm_add(mut sparse_bm, u32(id))
+	}
+	q := [0.25, -0.25, 0.5, -0.5]
+	defer {
+		unsafe { q.free() }
+	}
+	mut ex_sp := flat.nearest_filtered(&ctx, q, 5, &sparse_bm)!
+	mut ad_sp := hnsw.nearest_filtered(&ctx, q, 5, &sparse_bm, HnswSearchOptions{
+		ef_search:              16
+		filter_plan:            .adaptive
+		exact_filter_threshold: 30
+	})!
+	assert ad_sp.plan_used() == .exact_flat
+	assert ad_sp.len() == ex_sp.len() && ad_sp.len() == 5
+	for i in 0 .. 5 {
+		assert ad_sp.at(i)!.id == ex_sp.at(i)!.id
+		assert math.f64_bits(ad_sp.at(i)!.distance) == math.f64_bits(ex_sp.at(i)!.distance)
+	}
+	ex_sp.destroy()
+	ad_sp.destroy()
+
+	mut dense_bm := bitset.new_bitmap(bitset.BitmapConfig{ max_containers: 8 })!
+	for id := 11; id <= n_vecs; id++ {
+		vec_test_bm_add(mut dense_bm, u32(id))
+	}
+	mut ad_dn := hnsw.nearest_filtered(&ctx, q, 5, &dense_bm, HnswSearchOptions{
+		ef_search:              32
+		filter_plan:            .adaptive
+		exact_filter_threshold: 30
+	})!
+	assert ad_dn.plan_used() == .hnsw_graph
+	assert ad_dn.len() == 5
+	ad_dn.destroy()
+	dense_bm.destroy()
+
+	// Exercise exact_filtered_scan_locked branch where allow_card > live_n under .force_exact!
+	mut huge_bm := bitset.new_bitmap(bitset.BitmapConfig{ max_containers: 8 })!
+	for id := 1; id <= 300; id++ {
+		vec_test_bm_add(mut huge_bm, u32(id))
+	}
+	mut ex_hg := flat.nearest_filtered(&ctx, q, 5, &huge_bm)!
+	mut fe_hg := hnsw.nearest_filtered(&ctx, q, 5, &huge_bm, HnswSearchOptions{
+		ef_search:   16
+		filter_plan: .force_exact
+	})!
+	assert fe_hg.plan_used() == .exact_flat && fe_hg.len() == ex_hg.len() && fe_hg.len() == 5
+	for i in 0 .. 5 {
+		assert fe_hg.at(i)!.id == ex_hg.at(i)!.id
+		assert math.f64_bits(fe_hg.at(i)!.distance) == math.f64_bits(ex_hg.at(i)!.distance)
+	}
+	fe_hg.destroy()
+	ex_hg.destroy()
+	huge_bm.destroy()
+
+	if mut bad := hnsw.nearest_filtered(&ctx, q, 5, &sparse_bm, HnswSearchOptions{
+		ef_search:              16
+		filter_plan:            .adaptive
+		exact_filter_threshold: -1
+	})
+	{
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_options
+		errors.destroy_error(err)
+	}
+	sparse_bm.destroy()
+	flat.destroy()
+
+	mut box := &HnswAdaptiveTsanBox{}
+	a1 := HnswAdaptiveWorkerArgs{ hnsw: hnsw.clone_handle()!, dim: dim, errors: &box.errors }
+	a2 := HnswAdaptiveWorkerArgs{ hnsw: hnsw.clone_handle()!, dim: dim, errors: &box.errors }
+	a3 := HnswAdaptiveWorkerArgs{ hnsw: hnsw.clone_handle()!, dim: dim, errors: &box.errors }
+	a4 := HnswAdaptiveWorkerArgs{ hnsw: hnsw.clone_handle()!, dim: dim, errors: &box.errors }
+	run_hnsw_adaptive_workers(a1, a2, a3, a4)
+	errs := stdatomic.load_i64(&box.errors)
+	unsafe { free(box) }
+	hnsw.destroy()
+	assert errs == 0
 }

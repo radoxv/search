@@ -8,7 +8,7 @@
 
 ## 1. Responsibilities
 
-1. **Library Identity:** exposes `pub const version = '0.2.0'` matching `v.mod`.
+1. **Library Identity:** exposes `pub const version = '0.3.0'` matching `v.mod`.
 2. **Exact Retrieval Evaluation (`evaluate_at_k`):** computes exact IR
    `recall_at_k = hit_count / relevant_ids.len` (`1.0` if both slices empty,
    `0.0` if `relevant_ids` empty and retrieved non-empty) and
@@ -59,7 +59,7 @@ error code verbatim** without remapping.
 ## 3. Public API Surface
 
 ```v
-pub const version = '0.2.0'
+pub const version = '0.3.0'
 pub const hybrid_magic = [u8(`S`), `H`, `Y`, `B`]!
 pub const hybrid_format_version = u16(1)
 
