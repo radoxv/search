@@ -1721,3 +1721,155 @@ fn test_bmw_right_nested_or_bit_exact_and_large_k1() ! {
 	qa.destroy()
 	idx_rn.destroy()
 }
+
+struct DeepQueryPair {
+mut:
+	acc  Query
+	leaf Query
+}
+
+fn test_hardening_query_limits_on_search_text_huge_topk_and_max_int_bounds() ! {
+	bg := bctx.background()
+	// 1. search_text and search_text_filtered must enforce index query_limits.max_text_bytes,
+	//    and structured Query AST must enforce index max_nodes / max_depth / max_text_bytes
+	//    even when built with wider QueryLimits!
+	tight_q_cfg := IndexConfig{
+		...make_ft_cfg(.term_freq_only, .doc_id_asc, 1048576, []string{})
+		query_limits: QueryLimits{
+			max_nodes:      3
+			max_depth:      2
+			max_text_bytes: 20
+		}
+	}
+	mut idx_q := new_index(tight_q_cfg)!
+	defer {
+		idx_q.destroy()
+	}
+	idx_q.add(Document{ id: 1, body: 'a b c d e f alpha beta gamma delta' })!
+	if mut r := idx_q.search_text(&bg, 'aaaaaaaaaaaaaaaaaaaaaaaaa', .any_term, SearchOptions{
+		top_k:     5
+		threshold: .none_threshold
+	}) {
+		r.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	mut allow_bm := bitset.new_bitmap(bitset.BitmapConfig{ max_containers: 4 })!
+	defer {
+		allow_bm.destroy()
+	}
+	bitmap_add_u32(mut allow_bm, 1)!
+	if mut r := idx_q.search_text_filtered(&bg, 'aaaaaaaaaaaaaaaaaaaaaaaaa', .all_terms, &allow_bm,
+		SearchOptions{
+			top_k:     5
+			threshold: .none_threshold
+		}) {
+		r.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	// Deep boolean nesting built under wide limits fails closed against tight index query_limits.
+	wide_lim := QueryLimits{
+		max_nodes:      128
+		max_depth:      64
+		max_text_bytes: 1024
+	}
+	mut q_pair := &DeepQueryPair{
+		acc:  term_query('a', wide_lim)!
+		leaf: term_query('b', wide_lim)!
+	}
+	defer {
+		q_pair.acc.destroy()
+		q_pair.leaf.destroy()
+		unsafe { free(q_pair) }
+	}
+	for _ in 0 .. 16 {
+		next_q := q_pair.acc.or_query(&q_pair.leaf, wide_lim)!
+		q_pair.acc.destroy()
+		q_pair.acc = next_q
+	}
+	assert q_pair.acc.depth() == 17 && q_pair.acc.node_count() == 33
+	if mut r_deep := idx_q.search(&bg, &q_pair.acc, SearchOptions{
+		top_k:     5
+		threshold: .none_threshold
+	}) {
+		r_deep.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	// 2. Huge top_k = max_int must cap heap allocation to matched candidates (exact and BMW paths).
+	mut r_ex_big := idx_q.search_text(&bg, 'a b', .any_term, SearchOptions{
+		top_k:      max_int
+		threshold:  .none_threshold
+		count_mode: .exact_total
+	})!
+	assert r_ex_big.len() == 1 && r_ex_big.at(0)!.doc_id == 1
+	r_ex_big.destroy()
+	mut r_bm_big := idx_q.search_text(&bg, 'a b', .any_term, SearchOptions{
+		top_k:      max_int
+		threshold:  .none_threshold
+		count_mode: .top_k_upper_bound
+	})!
+	assert r_bm_big.len() == 1 && r_bm_big.at(0)!.doc_id == 1
+	r_bm_big.destroy()
+
+	// 3. max_docs = 1 << 32 (low 32 bits == 0) and max_int must not narrow/overflow sizing or SFTS decode!
+	pow32 := int(u64(1) << 32)
+	pow32_cfg := IndexConfig{
+		...make_ft_cfg(.term_freq_only, .doc_id_asc, 1048576, []string{})
+		max_docs:  pow32
+		max_terms: pow32
+		max_tags:  pow32
+	}
+	mut idx_p32 := new_index(pow32_cfg)!
+	defer {
+		idx_p32.destroy()
+	}
+	p32_tags := ['t1', 't2']
+	defer {
+		unsafe { (&array(&p32_tags)).free() }
+	}
+	for d := 1; d <= 10; d++ {
+		idx_p32.add(Document{ id: DocId(d), body: 'term_one term_two', tags: p32_tags })!
+	}
+	assert idx_p32.doc_count() == 10
+	mut snap_p32 := idx_p32.snapshot()!
+	assert snap_p32.doc_count() == 10
+	snap_p32.destroy()
+	raw_p32 := idx_p32.encode_bytes()!
+	defer {
+		unsafe { raw_p32.free() }
+	}
+	mut dec_p32 := decode_bytes(raw_p32, pow32_cfg)!
+	assert dec_p32.doc_count() == 10
+	dec_p32.destroy()
+
+	huge_cap_cfg := IndexConfig{
+		...make_ft_cfg(.term_freq_only, .doc_id_asc, 1048576, []string{})
+		max_docs:  max_int
+		max_terms: max_int
+		max_tags:  max_int
+	}
+	mut idx_big := new_index(huge_cap_cfg)!
+	defer {
+		idx_big.destroy()
+	}
+	for d := 1; d <= 10; d++ {
+		idx_big.add(Document{ id: DocId(d), body: 'term_one term_two' })!
+	}
+	assert idx_big.doc_count() == 10
+	raw_big := idx_big.encode_bytes()!
+	defer {
+		unsafe { raw_big.free() }
+	}
+	mut dec_big := decode_bytes(raw_big, huge_cap_cfg)!
+	assert dec_big.doc_count() == 10
+	dec_big.destroy()
+}

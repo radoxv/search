@@ -708,3 +708,145 @@ fn test_law_bmw_block_bounds_and_bit_exact_topk_parity() ! {
 		}
 	}
 }
+
+// Extreme-parameter BMW soundness & bit-exact parity: tests k1 across true subnormal min_f64
+// to max_f64, b at boundaries {0.0, 1e-12, 0.999999999999, 1.0}, >200 docs with true avgdl < 1.0
+// (sparse empty docs), high TF (80 repeats), ubiquitous IDF (df == N), and DocId(max_u32).
+fn test_law_bmw_extreme_parameters_skew_and_max_u32_soundness() ! {
+	bg := bctx.background()
+	min_subnormal := math.f64_from_bits(u64(1))
+	max_finite_f64 := math.f64_from_bits(u64(0x7fefffffffffffff))
+	extreme_k1s := [0.0, min_subnormal, 1e-9, 1.0, 1.0000000000000002, 1e6, 1e300, max_finite_f64]
+	extreme_bs := [0.0, 1e-12, 0.999999999999, 1.0]
+	defer {
+		unsafe {
+			(&array(&extreme_k1s)).free()
+			(&array(&extreme_bs)).free()
+		}
+	}
+	// Build a high-TF body (80 repeats of 'hot' + 'rare').
+	mut hot_buf := []u8{cap: 400}
+	unsafe { hot_buf.flags.set(.noslices) }
+	for i in 0 .. 80 {
+		if i > 0 {
+			hot_buf << u8(` `)
+		}
+		hot_buf << u8(`h`)
+		hot_buf << u8(`o`)
+		hot_buf << u8(`t`)
+	}
+	hot_buf << u8(` `)
+	hot_buf << u8(`r`)
+	hot_buf << u8(`a`)
+	hot_buf << u8(`r`)
+	hot_buf << u8(`e`)
+	hot_body := hot_buf.bytestr()
+	unsafe { hot_buf.free() }
+	defer {
+		unsafe { hot_body.free() }
+	}
+
+	for k1 in extreme_k1s {
+		for b in extreme_bs {
+			mut cfg := law_cfg()
+			cfg = IndexConfig{
+				...cfg
+				bm25:           Bm25Params{
+					k1:       k1
+					b:        b
+					idf_mode: .lucene_non_negative
+				}
+				tie_break:      .doc_id_desc
+				max_docs:       512
+				max_terms:      256
+				max_containers: 64
+			}
+			mut idx := new_index(cfg)!
+			// 240 docs with ~85% empty docs -> true avgdl < 1.0, plus high-TF doc and max_u32 doc.
+			for d := 1; d <= 240; d++ {
+				if d == 131 {
+					idx.add(Document{ id: DocId(d), body: hot_body })!
+				} else if d % 10 == 1 {
+					idx.add(Document{ id: DocId(d), body: 'all hot' })!
+				} else if d % 10 == 2 {
+					idx.add(Document{ id: DocId(d), body: 'all' })!
+				} else {
+					idx.add(Document{ id: DocId(d), body: '' })!
+				}
+			}
+			idx.add(Document{ id: DocId(max_u32), body: 'all hot hot hot' })!
+			idx.upsert(Document{ id: 61, body: 'all hot hot' })!
+			_ = idx.remove(71)!
+			assert idx.stats().avg_doc_len < 1.0
+
+			idx.state.mtx.lock()
+			bounds_ok := idx.state.data.verify_all_block_bounds()!
+			idx.state.mtx.unlock()
+			assert bounds_ok == 1
+
+			mut r_ex := idx.search_text(&bg, 'all hot rare', .any_term, SearchOptions{
+				top_k:      5
+				threshold:  .none_threshold
+				count_mode: .exact_total
+			})!
+			mut r_bm := idx.search_text(&bg, 'all hot rare', .any_term, SearchOptions{
+				top_k:      5
+				threshold:  .none_threshold
+				count_mode: .top_k_upper_bound
+			})!
+			assert !r_bm.is_total_matched_exact()
+			assert r_bm.total_matched() >= r_ex.total_matched()
+			assert r_ex.len() == r_bm.len() && r_ex.len() == 5
+			for i in 0 .. r_ex.len() {
+				he := r_ex.at(i)!
+				hb := r_bm.at(i)!
+				assert he.doc_id == hb.doc_id
+				assert he.matched_terms == hb.matched_terms
+				assert math.f64_bits(he.score) == math.f64_bits(hb.score)
+			}
+			r_ex.destroy()
+			r_bm.destroy()
+			idx.destroy()
+		}
+	}
+
+	// Ubiquitous-term corpus (df == N across 140 docs -> multiple BMW blocks at min positive IDF).
+	ubiq_cfg := IndexConfig{
+		...law_cfg()
+		bm25:      Bm25Params{
+			k1:       max_finite_f64
+			b:        1.0
+			idf_mode: .lucene_non_negative
+		}
+		max_docs:  256
+		max_terms: 64
+	}
+	mut idx_u := new_index(ubiq_cfg)!
+	for d := 1; d <= 140; d++ {
+		body := if d == 135 { 'common common common rare' } else { 'common pad' }
+		idx_u.add(Document{ id: DocId(d), body: body })!
+	}
+	idx_u.state.mtx.lock()
+	ubiq_ok := idx_u.state.data.verify_all_block_bounds()!
+	idx_u.state.mtx.unlock()
+	assert ubiq_ok == 1
+	mut ru_ex := idx_u.search_text(&bg, 'common rare', .any_term, SearchOptions{
+		top_k:      5
+		threshold:  .none_threshold
+		count_mode: .exact_total
+	})!
+	mut ru_bm := idx_u.search_text(&bg, 'common rare', .any_term, SearchOptions{
+		top_k:      5
+		threshold:  .none_threshold
+		count_mode: .top_k_upper_bound
+	})!
+	assert !ru_bm.is_total_matched_exact()
+	assert ru_ex.len() == ru_bm.len() && ru_ex.len() == 5
+	for i in 0 .. ru_ex.len() {
+		assert ru_ex.at(i)!.doc_id == ru_bm.at(i)!.doc_id
+		assert math.f64_bits(ru_ex.at(i)!.score) == math.f64_bits(ru_bm.at(i)!.score)
+	}
+	ru_ex.destroy()
+	ru_bm.destroy()
+	idx_u.destroy()
+}

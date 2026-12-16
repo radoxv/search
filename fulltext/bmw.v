@@ -290,10 +290,12 @@ fn (d &FullTextData) search_bmw_disjunctive(ctx &bctx.Context, unique_tids []int
 		}
 	}
 
+	ub_cap := if ub_matched > u64(max_int) { max_int } else { int(ub_matched) }
+	cap_k := if opts.top_k < ub_cap { opts.top_k } else { ub_cap }
 	cmp_fn := if d.ranker.tie_break == .doc_id_asc { worst_first_asc } else { worst_first_desc }
 	mut heap := tree.new_heap[SearchHit](tree.HeapConfig{
-		initial_cap: opts.top_k
-		max_cap:     opts.top_k
+		initial_cap: cap_k
+		max_cap:     cap_k
 	}, cmp_fn)!
 	defer {
 		heap.destroy()
@@ -417,9 +419,9 @@ fn (d &FullTextData) search_bmw_disjunctive(ctx &bctx.Context, unique_tids []int
 						score:         s
 						matched_terms: p + 1
 					}
-					if heap.len() < opts.top_k {
+					if heap.len() < cap_k {
 						heap.push(hit)!
-						if heap.len() == opts.top_k {
+						if heap.len() == cap_k {
 							if top := heap.peek() {
 								thr = if opts.threshold == .min_score && opts.min_score > top.score {
 									opts.min_score
@@ -503,8 +505,7 @@ fn (d &FullTextData) try_extract_pure_or_terms(q &Query, idx int, mut out_tids [
 		}
 		.term_q {
 			slice := q.text_buf[node.text_off..node.text_off + node.text_len]
-			raw := unsafe { tos(slice.data, slice.len) }
-			mut ts := d.az.analyze(raw) or { return map_analyzer_err(err) }
+			mut ts := d.az.analyze_bytes(slice) or { return map_analyzer_err(err) }
 			defer {
 				ts.destroy()
 			}

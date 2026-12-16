@@ -130,7 +130,7 @@ fn new_hnsw_state(cfg HnswConfig) !&HnswState {
 		errors.destroy_error(err)
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid hnsw rng config')
 	}
-	max_pow2 := next_pow2_at_least_4(cfg.max_vectors * 2)
+	max_pow2 := next_pow2_doubled(cfg.max_vectors)
 	init_pow2 := if max_pow2 < 16 { max_pow2 } else { 16 }
 	mut id_to_slot := hash.new_hash_map[u64, int](hash.HashMapConfig{
 		initial_cap:  init_pow2
@@ -378,23 +378,27 @@ fn (st &HnswState) pair_dist(s1 int, s2 int) !f64 {
 	return st.metric.distance(st.vectors[b1..b1 + dim], st.vectors[b2..b2 + dim])
 }
 
-fn (mut st HnswState) sample_level() !int {
-	if st.cfg.max_levels <= 1 {
+fn sample_level_from_rng(mut rng random.Rng, m int, max_levels int) int {
+	if max_levels <= 1 {
 		return 0
 	}
-	u := st.rng.next_f64_unit() or {
+	u := rng.next_f64_unit() or {
 		errors.destroy_error(err)
 		return 0
 	}
 	clamped := if u < 1e-15 { 1e-15 } else { u }
-	m_l := 1.0 / math.log(f64(st.cfg.m))
+	m_l := 1.0 / math.log(f64(m))
 	mut lvl := int(math.floor(-math.log(clamped) * m_l))
 	if lvl < 0 {
 		lvl = 0
-	} else if lvl >= st.cfg.max_levels {
-		lvl = st.cfg.max_levels - 1
+	} else if lvl >= max_levels {
+		lvl = max_levels - 1
 	}
 	return lvl
+}
+
+fn (mut st HnswState) sample_level() !int {
+	return sample_level_from_rng(mut st.rng, st.cfg.m, st.cfg.max_levels)
 }
 
 fn (mut st HnswState) greedy_search_layer(qvec []f64, ep int, layer int) !int {
@@ -500,7 +504,8 @@ fn (mut st HnswState) search_layer(qvec []f64, ep int, ef int, layer int, for_qu
 	ep_dist := st.slot_dist(qvec, ep)!
 	mut visited_count := 1
 
-	cap_h := if ef + 16 > 64 { ef + 16 } else { 64 }
+	eff_ef := if ef < st.total_slots { ef } else { st.total_slots }
+	cap_h := if eff_ef + 16 > 64 { eff_ef + 16 } else { 64 }
 	max_h := if st.total_slots > cap_h { st.total_slots } else { cap_h }
 	min_cmp := if st.cfg.tie_break == .id_asc { cmp_slot_min_asc } else { cmp_slot_min_desc }
 
@@ -511,7 +516,7 @@ fn (mut st HnswState) search_layer(qvec []f64, ep int, ef int, layer int, for_qu
 	defer {
 		cands.destroy()
 	}
-	mut res := []SlotCand{cap: ef}
+	mut res := []SlotCand{cap: if eff_ef > 0 { eff_ef } else { 1 }}
 	unsafe {
 		res.flags.set(.noslices)
 	}
@@ -638,32 +643,173 @@ fn (st &HnswState) select_neighbors(cands []SlotCand, m_max int) ![]int {
 	return selected
 }
 
-fn (mut st HnswState) prune_node_links(node_slot int, layer int, m_max int) ! {
-	adj := st.links[node_slot][layer]
-	if adj.len <= m_max {
-		return
+struct StagedPrune {
+mut:
+	nb_slot int
+	layer   int
+	new_adj []int
+}
+
+fn alloc_staged_prunes(cap_p int) []StagedPrune {
+	mut prunes := []StagedPrune{cap: if cap_p > 0 { cap_p } else { 1 }}
+	unsafe {
+		prunes.flags.set(.noslices)
 	}
-	mut cands := []SlotCand{len: adj.len, cap: adj.len}
-	defer {
-		unsafe { cands.free() }
-	}
-	for i in 0 .. adj.len {
-		nb := adj[i]
-		d := st.pair_dist(node_slot, nb)!
-		cands[i] = SlotCand{
-			slot: nb
-			dist: d
-			id:   st.slot_ids[nb]
+	return prunes
+}
+
+fn free_staged_prunes(mut prunes []StagedPrune) {
+	for i in 0 .. prunes.len {
+		unsafe {
+			if prunes[i].new_adj.cap > 0 {
+				prunes[i].new_adj.free()
+			}
 		}
 	}
-	sort_slot_cands_asc(mut cands, st.cfg.tie_break)
-	selected := st.select_neighbors(cands, m_max)!
-	defer {
-		unsafe { selected.free() }
+	unsafe {
+		if prunes.cap > 0 {
+			prunes.free()
+		}
 	}
-	st.links[node_slot][layer].clear()
-	for s in selected {
-		st.links[node_slot][layer] << s
+}
+
+fn (st &HnswState) cand_pair_dist(s1 int, s2 int, new_slot int, new_vec []f64) !f64 {
+	if s1 == new_slot {
+		return st.slot_dist(new_vec, s2)
+	}
+	if s2 == new_slot {
+		return st.slot_dist(new_vec, s1)
+	}
+	return st.pair_dist(s1, s2)
+}
+
+fn (st &HnswState) select_neighbors_with_new(cands []SlotCand, m_max int, new_slot int, new_vec []f64) ![]int {
+	if cands.len <= m_max || st.cfg.neighbor_select == .simple {
+		n := if cands.len < m_max { cands.len } else { m_max }
+		mut sel := []int{len: n, cap: n}
+		for i in 0 .. n {
+			sel[i] = cands[i].slot
+		}
+		return sel
+	}
+	mut selected := []int{cap: m_max}
+	mut discarded := []int{cap: cands.len}
+	unsafe {
+		selected.flags.set(.noslices)
+		discarded.flags.set(.noslices)
+	}
+	defer {
+		unsafe { discarded.free() }
+	}
+	for c in cands {
+		if selected.len >= m_max {
+			break
+		}
+		mut good := true
+		for r in selected {
+			d_er := st.cand_pair_dist(c.slot, r, new_slot, new_vec) or {
+				unsafe { selected.free() }
+				return err
+			}
+			if d_er < c.dist {
+				good = false
+				break
+			}
+		}
+		if good {
+			selected << c.slot
+		} else {
+			discarded << c.slot
+		}
+	}
+	for d_slot in discarded {
+		if selected.len >= m_max {
+			break
+		}
+		selected << d_slot
+	}
+	return selected
+}
+
+fn (st &HnswState) stage_reciprocal_prunes(new_slot int, new_id VectorId, new_vec []f64, exclude_slot int, per_layer [][]int, mut prunes []StagedPrune) ! {
+	for l := per_layer.len - 1; l >= 0; l-- {
+		m_max := if l == 0 { st.cfg.m * 2 } else { st.cfg.m }
+		for nb in per_layer[l] {
+			adj := st.links[nb][l]
+			if adj.len + 1 <= m_max {
+				continue
+			}
+			total := adj.len + 1
+			mut live_cands := []SlotCand{cap: total}
+			mut tomb_cands := []SlotCand{cap: total}
+			unsafe {
+				live_cands.flags.set(.noslices)
+				tomb_cands.flags.set(.noslices)
+			}
+			for i in 0 .. adj.len {
+				e := adj[i]
+				d := st.pair_dist(nb, e) or {
+					unsafe {
+						live_cands.free()
+						tomb_cands.free()
+					}
+					return err
+				}
+				sc := SlotCand{
+					slot: e
+					dist: d
+					id:   st.slot_ids[e]
+				}
+				if e == exclude_slot || st.slot_tombstones.contains(u32(e)) {
+					tomb_cands << sc
+				} else {
+					live_cands << sc
+				}
+			}
+			d_new := st.slot_dist(new_vec, nb) or {
+				unsafe {
+					live_cands.free()
+					tomb_cands.free()
+				}
+				return err
+			}
+			live_cands << SlotCand{
+				slot: new_slot
+				dist: d_new
+				id:   new_id
+			}
+			sort_slot_cands_asc(mut live_cands, st.cfg.tie_break)
+			selected := st.select_neighbors_with_new(live_cands, m_max, new_slot, new_vec) or {
+				unsafe {
+					live_cands.free()
+					tomb_cands.free()
+				}
+				return err
+			}
+			mut final_adj := []int{cap: m_max}
+			unsafe { final_adj.flags.set(.noslices) }
+			for s in selected {
+				final_adj << s
+			}
+			unsafe { selected.free() }
+			if final_adj.len < m_max && tomb_cands.len > 0 {
+				sort_slot_cands_asc(mut tomb_cands, st.cfg.tie_break)
+				need := m_max - final_adj.len
+				take := if tomb_cands.len < need { tomb_cands.len } else { need }
+				for ti in 0 .. take {
+					final_adj << tomb_cands[ti].slot
+				}
+			}
+			unsafe {
+				live_cands.free()
+				tomb_cands.free()
+			}
+			prunes << StagedPrune{
+				nb_slot: nb
+				layer:   l
+				new_adj: final_adj
+			}
+		}
 	}
 }
 
@@ -673,6 +819,17 @@ fn alloc_planned_links(cap_l int) [][]int {
 		planned.flags.set(.noslices)
 	}
 	return planned
+}
+
+fn clear_planned_links(mut per_layer [][]int) {
+	for i in 0 .. per_layer.len {
+		unsafe {
+			if per_layer[i].cap > 0 {
+				per_layer[i].free()
+			}
+		}
+	}
+	per_layer.clear()
 }
 
 fn free_planned_links(mut per_layer [][]int) {
@@ -690,16 +847,18 @@ fn free_planned_links(mut per_layer [][]int) {
 	}
 }
 
-fn (mut st HnswState) plan_links_for_vec(qvec []f64, lvl int, exclude_slot int, mut per_layer [][]int) ! {
-	if st.live_count == 0 || st.entry_slot < 0 || (exclude_slot >= 0 && st.live_count == 1) {
-		return
-	}
-	mut cur_ep := st.entry_slot
-	for l := st.max_level; l > lvl; l-- {
+fn (mut st HnswState) plan_links_from_entry(qvec []f64, lvl int, ep int, ep_lvl int, exclude_slot int, mut per_layer [][]int) ! {
+	mut cur_ep := ep
+	for l := ep_lvl; l > lvl; l-- {
 		cur_ep = st.greedy_search_layer(qvec, cur_ep, l)!
 	}
-	start_l := if lvl < st.max_level { lvl } else { st.max_level }
-	mut cands := []SlotCand{cap: st.cfg.ef_construction}
+	start_l := if lvl < ep_lvl { lvl } else { ep_lvl }
+	cands_cap := if st.cfg.ef_construction < st.total_slots {
+		st.cfg.ef_construction
+	} else {
+		st.total_slots
+	}
+	mut cands := []SlotCand{cap: if cands_cap > 0 { cands_cap } else { 1 }}
 	unsafe {
 		cands.flags.set(.noslices)
 	}
@@ -720,29 +879,74 @@ fn (mut st HnswState) plan_links_for_vec(qvec []f64, lvl int, exclude_slot int, 
 	}
 }
 
-fn (mut st HnswState) apply_planned_links(new_slot int, lvl int, exclude_slot int, mut per_layer [][]int) ! {
+fn (mut st HnswState) plan_links_for_vec(qvec []f64, lvl int, exclude_slot int, mut per_layer [][]int) !(int, int) {
+	if st.live_count == 0 || st.entry_slot < 0 || (exclude_slot >= 0 && st.live_count == 1) {
+		return -1, -1
+	}
+	st.plan_links_from_entry(qvec, lvl, st.entry_slot, st.max_level, exclude_slot, mut per_layer)!
+	if per_layer.len > 0 && per_layer[0].len == 0
+		&& (st.slot_tombstones.contains(u32(st.entry_slot)) || st.entry_slot == exclude_slot) {
+		// Tombstoned/replaced entry reached no live layer-0 nodes; promote the highest-level
+		// remaining live slot and replan from it so the new node stays connected to live graph.
+		mut best_slot := -1
+		mut best_lvl := -1
+		for s in 0 .. st.total_slots {
+			if s == exclude_slot || st.slot_tombstones.contains(u32(s)) {
+				continue
+			}
+			if st.slot_levels[s] > best_lvl {
+				best_lvl = st.slot_levels[s]
+				best_slot = s
+			}
+		}
+		clear_planned_links(mut per_layer)
+		if best_slot < 0 {
+			return -1, -1
+		}
+		st.plan_links_from_entry(qvec, lvl, best_slot, best_lvl, exclude_slot, mut per_layer)!
+		return best_slot, best_lvl
+	}
+	return -1, -1
+}
+
+fn (mut st HnswState) apply_planned_links(new_slot int, lvl int, promote_slot int, promote_lvl int, per_layer [][]int, prunes []StagedPrune) {
 	if per_layer.len == 0 {
 		st.entry_slot = new_slot
 		st.max_level = lvl
-		free_planned_links(mut per_layer)
 		return
 	}
 	for l := per_layer.len - 1; l >= 0; l-- {
-		m_max := if l == 0 { st.cfg.m * 2 } else { st.cfg.m }
 		for nb in per_layer[l] {
 			st.links[new_slot][l] << nb
-			st.links[nb][l] << new_slot
-			if st.links[nb][l].len > m_max {
-				st.prune_node_links(nb, l, m_max)!
+			mut pi := -1
+			for idx, pr in prunes {
+				if pr.nb_slot == nb && pr.layer == l {
+					pi = idx
+					break
+				}
+			}
+			if pi >= 0 {
+				st.links[nb][l].clear()
+				for s in prunes[pi].new_adj {
+					st.links[nb][l] << s
+				}
+			} else {
+				st.links[nb][l] << new_slot
 			}
 		}
 	}
-	if (per_layer[0].len == 0 && (st.slot_tombstones.contains(u32(st.entry_slot))
-		|| st.entry_slot == exclude_slot)) || lvl > st.max_level {
+	if promote_slot >= 0 {
+		if lvl > promote_lvl {
+			st.entry_slot = new_slot
+			st.max_level = lvl
+		} else {
+			st.entry_slot = promote_slot
+			st.max_level = promote_lvl
+		}
+	} else if lvl > st.max_level {
 		st.entry_slot = new_slot
 		st.max_level = lvl
 	}
-	free_planned_links(mut per_layer)
 }
 
 fn (mut st HnswState) link_new_slot(new_slot int, lvl int) ! {
@@ -751,15 +955,14 @@ fn (mut st HnswState) link_new_slot(new_slot int, lvl int) ! {
 	qvec := unsafe { st.vectors[qbase..qbase + dim] }
 	cap_l := if lvl < st.max_level { lvl + 1 } else { st.max_level + 1 }
 	mut planned := alloc_planned_links(cap_l)
-	mut ok := false
+	mut prunes := alloc_staged_prunes(st.cfg.m * 2)
 	defer {
-		if !ok {
-			free_planned_links(mut planned)
-		}
+		free_staged_prunes(mut prunes)
+		free_planned_links(mut planned)
 	}
-	st.plan_links_for_vec(qvec, lvl, -1, mut planned)!
-	ok = true
-	st.apply_planned_links(new_slot, lvl, -1, mut planned)!
+	promote_slot, promote_lvl := st.plan_links_for_vec(qvec, lvl, -1, mut planned)!
+	st.stage_reciprocal_prunes(new_slot, st.slot_ids[new_slot], qvec, -1, planned, mut prunes)!
+	st.apply_planned_links(new_slot, lvl, promote_slot, promote_lvl, planned, prunes)
 }
 
 fn prepare_hnsw_locked(mut st HnswState, id VectorId, vec []f64, is_upsert bool) !PreparedVector {
@@ -795,7 +998,7 @@ fn prepare_hnsw_locked(mut st HnswState, id VectorId, vec []f64, is_upsert bool)
 			unsafe { pvec.free() }
 		}
 	}
-	prepare_vec_into(vec, mut pvec, st.cfg.dim, st.cfg.normalize, st.cfg.zero_norm)!
+	prepare_vec_into(vec, mut pvec, st.cfg.dim, st.cfg.metric, st.cfg.normalize, st.cfg.zero_norm)!
 	lease := st.budget.acquire(hnsw_entry_bytes(st.cfg.dim, st.cfg.m)) or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'hnsw memory_budget_bytes exceeded')
@@ -842,20 +1045,22 @@ fn commit_hnsw_locked(mut st HnswState, mut p PreparedVector) ! {
 		}
 	}
 	new_slot := st.total_slots
-	st.ensure_slot_cap(new_slot + 1)!
-	lvl := st.sample_level()!
+	// Sample level using a temporary RNG copy and stage ALL link planning + reciprocal pruning
+	// BEFORE mutating st.rng, st.total_slots, st.vectors, st.links, or any live index state.
+	mut next_rng := st.rng
+	lvl := sample_level_from_rng(mut next_rng, st.cfg.m, st.cfg.max_levels)
 
-	// Compute all distances and neighbor selections BEFORE mutating any graph or index state.
 	cap_l := if lvl < st.max_level { lvl + 1 } else { st.max_level + 1 }
 	mut planned := alloc_planned_links(cap_l)
-	mut committed := false
+	mut prunes := alloc_staged_prunes(st.cfg.m * 2)
 	defer {
-		if !committed {
-			free_planned_links(mut planned)
-		}
+		free_staged_prunes(mut prunes)
+		free_planned_links(mut planned)
 	}
-	st.plan_links_for_vec(p.vec, lvl, old_slot, mut planned)!
+	promote_slot, promote_lvl := st.plan_links_for_vec(p.vec, lvl, old_slot, mut planned)!
+	st.stage_reciprocal_prunes(new_slot, p.id, p.vec, old_slot, planned, mut prunes)!
 
+	st.ensure_slot_cap(new_slot + 1)!
 	st.links[new_slot] = alloc_hnsw_links_for_slot(lvl, st.cfg.m)
 	dim := st.cfg.dim
 	base := new_slot * dim
@@ -866,8 +1071,8 @@ fn commit_hnsw_locked(mut st HnswState, mut p PreparedVector) ! {
 	st.slot_levels[new_slot] = lvl
 	st.total_slots++
 
-	committed = true
-	st.apply_planned_links(new_slot, lvl, old_slot, mut planned)!
+	st.apply_planned_links(new_slot, lvl, promote_slot, promote_lvl, planned, prunes)
+	st.rng = next_rng
 
 	if old_slot >= 0 {
 		added_tomb := st.slot_tombstones.add(u32(old_slot)) or {
@@ -1322,7 +1527,9 @@ pub fn (idx &HnswIndex) stats() HnswStats {
 // HNSW search without allocating any intersection bitmap. Strictly bounded by HNSW graph
 // work O(ef_search * m) (never scaling linearly with huge live_n) so large graphs stay bounded.
 fn adaptive_exact_cutoff(live_n u64, ef_search int, m int) u64 {
-	graph_work := u64(ef_search) * u64(if m > 2 { m } else { 2 })
+	m_u64 := u64(if m > 2 { m } else { 2 })
+	ef_u64 := u64(ef_search)
+	graph_work := if ef_u64 > max_u64 / m_u64 { max_u64 } else { ef_u64 * m_u64 }
 	mut cut := if graph_work > u64(128) { graph_work } else { u64(128) }
 	if live_n < cut {
 		cut = live_n
@@ -1331,10 +1538,11 @@ fn adaptive_exact_cutoff(live_n u64, ef_search int, m int) u64 {
 }
 
 fn (st &HnswState) exact_filtered_scan_locked(ctx &bctx.Context, qbuf []f64, k int, allow_ids &bitset.Bitmap) !SearchResult {
+	cap_k := if k < st.live_count { k } else { st.live_count }
 	max_cmp := if st.cfg.tie_break == .id_asc { cmp_slot_max_asc } else { cmp_slot_max_desc }
 	mut heap := tree.new_heap[SlotCand](tree.HeapConfig{
-		initial_cap: k
-		max_cap:     k
+		initial_cap: cap_k
+		max_cap:     cap_k
 	}, max_cmp)!
 	defer {
 		heap.destroy()
@@ -1367,7 +1575,7 @@ fn (st &HnswState) exact_filtered_scan_locked(ctx &bctx.Context, qbuf []f64, k i
 					dist: d
 					id:   VectorId(aid)
 				}
-				if heap.len() < k {
+				if heap.len() < cap_k {
 					heap.push(sc)!
 				} else if w := heap.peek() {
 					cmp_v := if st.cfg.tie_break == .id_asc {
@@ -1401,7 +1609,7 @@ fn (st &HnswState) exact_filtered_scan_locked(ctx &bctx.Context, qbuf []f64, k i
 				dist: d
 				id:   vid
 			}
-			if heap.len() < k {
+			if heap.len() < cap_k {
 				heap.push(sc)!
 			} else if w := heap.peek() {
 				cmp_v := if st.cfg.tie_break == .id_asc {
@@ -1458,7 +1666,7 @@ fn (idx &HnswIndex) nearest_impl(ctx &bctx.Context, query []f64, k int, allow_id
 	defer {
 		unsafe { qbuf.free() }
 	}
-	prepare_vec_into(query, mut qbuf, dim, st.cfg.normalize, st.cfg.zero_norm)!
+	prepare_vec_into(query, mut qbuf, dim, st.cfg.metric, st.cfg.normalize, st.cfg.zero_norm)!
 	if st.live_count == 0 || st.entry_slot < 0 || (check_filter && allow_ids.cardinality() == 0) {
 		return new_search_result_with_plan([]Neighbor{}, 0, .exact_flat)
 	}
@@ -1488,7 +1696,8 @@ fn (idx &HnswIndex) nearest_impl(ctx &bctx.Context, query []f64, k int, allow_id
 		cur_ep = st.greedy_search_layer(qbuf, cur_ep, l)!
 	}
 	check_ctx(ctx)!
-	mut cands := []SlotCand{cap: opts.ef_search}
+	cands_cap := if opts.ef_search < st.live_count { opts.ef_search } else { st.live_count }
+	mut cands := []SlotCand{cap: if cands_cap > 0 { cands_cap } else { 1 }}
 	unsafe {
 		cands.flags.set(.noslices)
 	}
@@ -1499,26 +1708,69 @@ fn (idx &HnswIndex) nearest_impl(ctx &bctx.Context, query []f64, k int, allow_id
 		-1, mut cands)!
 	// If selective filter yielded fewer than k allowed live hits, scan unvisited allowed IDs.
 	if check_filter && cands.len < k {
+		fb_k := if k < st.live_count { k } else { st.live_count }
 		max_cmp := if st.cfg.tie_break == .id_asc { cmp_slot_max_asc } else { cmp_slot_max_desc }
 		mut fallback_heap := tree.new_heap[SlotCand](tree.HeapConfig{
-			initial_cap: k
-			max_cap:     k
+			initial_cap: fb_k
+			max_cap:     fb_k
 		}, max_cmp)!
 		defer {
 			fallback_heap.destroy()
 		}
 		for c in cands {
-			fallback_heap.push(c)!
+			if fallback_heap.len() < fb_k {
+				fallback_heap.push(c)!
+			}
 		}
 		vgen := st.visited_gen
-		mut it := allow_ids.iter()
-		for {
-			aid := it.next() or { break }
-			if aid == 0 {
-				continue
+		mut checked := 0
+		if allow_ids.cardinality() <= u64(st.total_slots) {
+			mut it := allow_ids.iter()
+			for {
+				aid := it.next() or { break }
+				checked++
+				if (checked & 255) == 0 {
+					check_ctx(ctx)!
+				}
+				if aid == 0 {
+					continue
+				}
+				if slot := st.id_to_slot.get(u64(aid)) {
+					if st.visited_marks[slot] == vgen || st.slot_tombstones.contains(u32(slot)) {
+						continue
+					}
+					st.visited_marks[slot] = vgen
+					d := st.slot_dist(qbuf, slot)!
+					visited++
+					sc := SlotCand{
+						slot: slot
+						dist: d
+						id:   VectorId(aid)
+					}
+					if fallback_heap.len() < fb_k {
+						fallback_heap.push(sc)!
+					} else if w := fallback_heap.peek() {
+						cmp_v := if st.cfg.tie_break == .id_asc {
+							cmp_slot_min_asc(sc, w)
+						} else {
+							cmp_slot_min_desc(sc, w)
+						}
+						if cmp_v < 0 {
+							_ = fallback_heap.replace_top(sc)!
+						}
+					}
+				}
 			}
-			if slot := st.id_to_slot.get(u64(aid)) {
-				if st.visited_marks[slot] == vgen {
+		} else {
+			for slot in 0 .. st.total_slots {
+				if (slot & 255) == 255 {
+					check_ctx(ctx)!
+				}
+				if st.visited_marks[slot] == vgen || st.slot_tombstones.contains(u32(slot)) {
+					continue
+				}
+				vid := st.slot_ids[slot]
+				if !allow_ids.contains(u32(vid)) {
 					continue
 				}
 				st.visited_marks[slot] = vgen
@@ -1527,9 +1779,9 @@ fn (idx &HnswIndex) nearest_impl(ctx &bctx.Context, query []f64, k int, allow_id
 				sc := SlotCand{
 					slot: slot
 					dist: d
-					id:   VectorId(aid)
+					id:   vid
 				}
-				if fallback_heap.len() < k {
+				if fallback_heap.len() < fb_k {
 					fallback_heap.push(sc)!
 				} else if w := fallback_heap.peek() {
 					cmp_v := if st.cfg.tie_break == .id_asc {

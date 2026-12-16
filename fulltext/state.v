@@ -11,6 +11,7 @@ import sync
 import sync.stdatomic
 
 const bmw_block_size = 64
+const fulltext_max_map_entries = 805306368
 
 struct PostingEntry {
 mut:
@@ -117,12 +118,20 @@ fn next_fulltext_index_id() u64 {
 	return u64(stdatomic.add_u64(ptr, 1))
 }
 
-fn next_pow2_at_least_4(n int) int {
-	mut p := 4
-	for p < n && p < 1073741824 {
+fn next_pow2_at_least_4_u64(count int) int {
+	cap_limit := u64(1073741824)
+	n := if count <= 0 {
+		u64(4)
+	} else if u64(count) >= cap_limit / u64(2) {
+		cap_limit
+	} else {
+		u64(count) * u64(2)
+	}
+	mut p := u64(4)
+	for p < n && p < cap_limit {
 		p *= 2
 	}
-	return p
+	return int(p)
 }
 
 fn bytes_equal(a []u8, b []u8) bool {
@@ -397,7 +406,7 @@ fn init_fulltext_data(cfg IndexConfig, az_cfg analyzer.AnalyzerConfig, profile c
 			live_docs.destroy()
 		}
 	}
-	doc_pow2 := next_pow2_at_least_4(cfg.max_docs * 2)
+	doc_pow2 := next_pow2_at_least_4_u64(cfg.max_docs)
 	doc_init := if doc_pow2 < 16 { doc_pow2 } else { 16 }
 	mut doc_map := hash.new_hash_map[u64, int](hash.HashMapConfig{
 		initial_cap:  doc_init
@@ -411,7 +420,7 @@ fn init_fulltext_data(cfg IndexConfig, az_cfg analyzer.AnalyzerConfig, profile c
 			doc_map.destroy()
 		}
 	}
-	term_pow2 := next_pow2_at_least_4(cfg.max_terms * 2)
+	term_pow2 := next_pow2_at_least_4_u64(cfg.max_terms)
 	term_init := if term_pow2 < 16 { term_pow2 } else { 16 }
 	mut term_buckets := hash.new_hash_map[u64, int](hash.HashMapConfig{
 		initial_cap:  term_init
@@ -425,7 +434,7 @@ fn init_fulltext_data(cfg IndexConfig, az_cfg analyzer.AnalyzerConfig, profile c
 			term_buckets.destroy()
 		}
 	}
-	tag_pow2 := next_pow2_at_least_4(cfg.max_tags * 2)
+	tag_pow2 := next_pow2_at_least_4_u64(cfg.max_tags)
 	tag_init := if tag_pow2 < 16 { tag_pow2 } else { 16 }
 	mut tag_buckets := hash.new_hash_map[u64, int](hash.HashMapConfig{
 		initial_cap:  tag_init
@@ -606,7 +615,7 @@ fn clone_fulltext_data(src &FullTextData, az_cfg &analyzer.AnalyzerConfig) !Full
 			live_docs.destroy()
 		}
 	}
-	doc_pow2 := next_pow2_at_least_4(src.max_docs * 2)
+	doc_pow2 := next_pow2_at_least_4_u64(src.max_docs)
 	doc_init := if doc_pow2 < 16 { doc_pow2 } else { 16 }
 	mut doc_map := hash.new_hash_map[u64, int](hash.HashMapConfig{
 		initial_cap:  doc_init
@@ -620,7 +629,7 @@ fn clone_fulltext_data(src &FullTextData, az_cfg &analyzer.AnalyzerConfig) !Full
 			doc_map.destroy()
 		}
 	}
-	term_pow2 := next_pow2_at_least_4(src.max_terms * 2)
+	term_pow2 := next_pow2_at_least_4_u64(src.max_terms)
 	term_init := if term_pow2 < 16 { term_pow2 } else { 16 }
 	mut term_buckets := hash.new_hash_map[u64, int](hash.HashMapConfig{
 		initial_cap:  term_init
@@ -634,7 +643,7 @@ fn clone_fulltext_data(src &FullTextData, az_cfg &analyzer.AnalyzerConfig) !Full
 			term_buckets.destroy()
 		}
 	}
-	tag_pow2 := next_pow2_at_least_4(src.max_tags * 2)
+	tag_pow2 := next_pow2_at_least_4_u64(src.max_tags)
 	tag_init := if tag_pow2 < 16 { tag_pow2 } else { 16 }
 	mut tag_buckets := hash.new_hash_map[u64, int](hash.HashMapConfig{
 		initial_cap:  tag_init
@@ -1044,7 +1053,7 @@ fn prepare_doc_locked(mut st FullTextState, doc Document, is_upsert bool) !Prepa
 	if !is_upsert && exists {
 		return errors.new_literal(err_duplicate_doc, .conflict, 'duplicate doc_id in fulltext index')
 	}
-	if !exists && d.live_doc_count >= d.max_docs {
+	if !exists && (d.live_doc_count >= d.max_docs || d.live_doc_count >= fulltext_max_map_entries) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'fulltext max_docs exceeded')
 	}
 	if !can_add_to_bitmap(&d.live_docs, d.live_doc_keys, u32(doc.id), d.max_containers) {
@@ -1217,10 +1226,12 @@ fn prepare_doc_locked(mut st FullTextState, doc Document, is_upsert bool) !Prepa
 			}
 		}
 	}
-	if d.live_term_count + new_terms_cnt - reclaimed_terms > d.max_terms {
+	net_terms := d.live_term_count + new_terms_cnt - reclaimed_terms
+	if net_terms > d.max_terms || net_terms > fulltext_max_map_entries {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'fulltext max_terms exceeded')
 	}
-	if d.live_tag_count + new_tags_cnt - reclaimed_tags > d.max_tags {
+	net_tags := d.live_tag_count + new_tags_cnt - reclaimed_tags
+	if net_tags > d.max_tags || net_tags > fulltext_max_map_entries {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'fulltext max_tags exceeded')
 	}
 

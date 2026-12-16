@@ -768,9 +768,9 @@ pub fn (idx &QGramIndex) analyzer_fingerprint() u64 {
 	return idx.state.base.az_fp
 }
 
-fn (qg &QGramData) count_reclaimable_keys(hb hash.HashBuilder, syms []u32) int {
+fn (qg &QGramData) count_reclaimable_keys(hb hash.HashBuilder, syms []u32) (int, int) {
 	if syms.len == 0 {
-		return 0
+		return 0, 0
 	}
 	mut grams := []QGramCount{cap: syms.len + qg.q}
 	unsafe { grams.flags.set(.noslices) }
@@ -786,15 +786,18 @@ fn (qg &QGramData) count_reclaimable_keys(hb hash.HashBuilder, syms []u32) int {
 			}
 		}
 	}
-	return reclaim
+	return reclaim, grams.len
 }
 
 fn (mut st QGramState) add_or_upsert_locked(term_id TermId, raw_term string, is_upsert bool) ! {
 	if st.base.closed {
 		return errors.new_literal(err_closed, .closed, 'qgram index is closed')
 	}
-	ulen := preview_analyzed_unit_len(&st.base.data, raw_term)!
 	existed := st.base.data.id_map.contains(u64(term_id))
+	if !is_upsert && existed {
+		return errors.new_literal(err_duplicate_term, .conflict, 'duplicate term_id in fuzzy index')
+	}
+	ulen := preview_analyzed_unit_len(&st.base.data, raw_term)!
 	old_slot := if existed { st.base.data.id_map.get(u64(term_id)) or { -1 } } else { -1 }
 	mut old_syms := []u32{}
 	unsafe { old_syms.flags.set(.noslices) }
@@ -809,16 +812,19 @@ fn (mut st QGramState) add_or_upsert_locked(term_id TermId, raw_term string, is_
 	mut old_posts := 0
 	if old_slot >= 0 && st.base.data.slots[old_slot].live {
 		extract_slot_syms_into(&st.base.data, old_slot, mut old_syms)
-		reclaim_keys = st.qgram.count_reclaimable_keys(st.base.data.hb, old_syms)
-		old_posts = old_syms.len + st.qgram.q - 1
+		reclaim_keys, old_posts = st.qgram.count_reclaimable_keys(st.base.data.hb, old_syms)
 	}
-	new_grams := ulen + st.qgram.q - 1
-	max_entries := (st.qgram.gram_max_cap * 3) / 4
-	net_keys := st.qgram.gram_map.len() - reclaim_keys + new_grams
-	if net_keys > max_entries {
+	new_grams_u64 := u64(ulen) + u64(st.qgram.q) - u64(1)
+	max_entries := (u64(st.qgram.gram_max_cap) * u64(3)) / u64(4)
+	base_keys := if st.qgram.gram_map.len() > reclaim_keys {
+		u64(st.qgram.gram_map.len() - reclaim_keys)
+	} else {
+		u64(0)
+	}
+	if new_grams_u64 > max_entries || base_keys > max_entries - new_grams_u64 {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'qgram table capacity exceeded')
 	}
-	add_aux := u64(new_grams) * u64(48)
+	add_aux := if new_grams_u64 > max_u64 / u64(48) { max_u64 } else { new_grams_u64 * u64(48) }
 	reclaim_aux := u64(reclaim_keys) * u64(32) + u64(old_posts) * u64(16)
 	est_extra := if add_aux > reclaim_aux { add_aux - reclaim_aux } else { u64(0) }
 

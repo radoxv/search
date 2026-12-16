@@ -118,6 +118,15 @@ pub fn (idx &FlatIndex) encode_bytes() ![]u8 {
 
 fn check_decoded_vec_norm(vec []f64, norm_pol NormalizeInputPolicy, metric MetricKind, zero_norm ZeroNormPolicy) ! {
 	if norm_pol != .l2_normalize {
+		if metric == .cosine && zero_norm == .reject {
+			norm := numeric.norm_l2(vec, .reject) or { return map_numeric_err(err) }
+			if !math.is_finite(norm) {
+				return errors.new_literal(err_corrupt, .corrupt, 'decoded vector has non-finite norm')
+			}
+			if norm == 0.0 {
+				return errors.new_literal(err_corrupt, .corrupt, 'decoded zero-norm vector under cosine reject policy')
+			}
+		}
 		return
 	}
 	norm := numeric.norm_l2(vec, .reject) or { return map_numeric_err(err) }
@@ -141,15 +150,21 @@ fn populate_flat_state(mut r codec.Reader, mut st FlatState, count int, dim int)
 		st.update_aggregate_lease(u64(count) * flat_entry_bytes(dim))!
 	}
 	for slot in 0 .. count {
-		vid := VectorId(r.read_u32()!)
+		vid := VectorId(r.read_u32() or { return map_codec_err(err) })
 		base := slot * dim
 		for d in 0 .. dim {
-			st.vectors[base + d] = r.read_f64()!
+			st.vectors[base + d] = r.read_f64() or { return map_codec_err(err) }
 		}
 		st.slot_ids[slot] = vid
 		st.live_count++
-		st.id_to_slot.set(u64(vid), slot)!
-		added_bm := st.live_bitmap.add(u32(vid))!
+		st.id_to_slot.set(u64(vid), slot) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'SVFL id map capacity exceeded')
+		}
+		added_bm := st.live_bitmap.add(u32(vid)) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'SVFL max_containers exceeded')
+		}
 		if added_bm {
 			record_bitmap_add(mut st.live_containers, u32(vid))!
 		}
@@ -191,7 +206,7 @@ pub fn decode_flat_bytes(raw []u8, cfg FlatConfig) !FlatIndex {
 		return errors.new_literal(err_corrupt, .corrupt, 'SVFL header does not match FlatConfig')
 	}
 	count_u32 := r.read_u32() or { return map_codec_err(err) }
-	if count_u32 > u32(cfg.max_vectors) {
+	if u64(count_u32) > u64(cfg.max_vectors) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'SVFL count exceeds max_vectors')
 	}
 	count := int(count_u32)
@@ -199,8 +214,11 @@ pub fn decode_flat_bytes(raw []u8, cfg FlatConfig) !FlatIndex {
 	if u64(count) * flat_entry_bytes(dim) > cfg.memory_budget_bytes {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'SVFL exceeds memory_budget_bytes')
 	}
-	expected_rem := count * (4 + dim * 8)
-	if r.remaining() != expected_rem {
+	per_rec := u64(4) + u64(dim) * u64(8)
+	if u64(count) > 0 && per_rec > max_u64 / u64(count) {
+		return errors.new_literal(err_corrupt, .corrupt, 'SVFL payload length overflow')
+	}
+	if u64(r.remaining()) != u64(count) * per_rec {
 		return errors.new_literal(err_corrupt, .corrupt, 'SVFL payload length mismatch')
 	}
 	// Pre-validate all records (non-zero, unique IDs, finite coords, unit-norm) before allocating FlatState.
@@ -348,7 +366,7 @@ fn decode_hnsw_into(mut r codec.Reader, cfg HnswConfig, total_slots int, entry_s
 		st.ensure_slot_cap(total_slots)!
 		st.update_aggregate_lease(u64(total_slots) * hnsw_entry_bytes(dim, cfg.m))!
 	}
-	mut observed_max_level := -1
+	mut observed_max_live_level := -1
 	for s in 0 .. total_slots {
 		vid_u32 := r.read_u32() or { return map_codec_err(err) }
 		if vid_u32 == 0 {
@@ -362,8 +380,8 @@ fn decode_hnsw_into(mut r codec.Reader, cfg HnswConfig, total_slots int, entry_s
 		if lvl < 0 || lvl >= cfg.max_levels {
 			return errors.new_literal(err_corrupt, .corrupt, 'SHNS slot level out of bounds')
 		}
-		if lvl > observed_max_level {
-			observed_max_level = lvl
+		if tomb == 0 && lvl > observed_max_live_level {
+			observed_max_live_level = lvl
 		}
 		st.slot_ids[s] = VectorId(vid_u32)
 		st.slot_levels[s] = lvl
@@ -429,7 +447,8 @@ fn decode_hnsw_into(mut r codec.Reader, cfg HnswConfig, total_slots int, entry_s
 		return errors.new_literal(err_corrupt, .corrupt, 'trailing payload bytes in SHNS')
 	}
 	if total_slots > 0 {
-		if observed_max_level != max_level || st.slot_levels[entry_slot] != max_level {
+		if st.slot_levels[entry_slot] != max_level
+			|| (st.live_count > 0 && observed_max_live_level > max_level) {
 			return errors.new_literal(err_corrupt, .corrupt, 'SHNS entry_slot or max_level inconsistent with slot levels')
 		}
 		for s in 0 .. total_slots {
@@ -485,7 +504,7 @@ pub fn decode_hnsw_bytes(raw []u8, cfg HnswConfig) !HnswIndex {
 		return errors.new_literal(err_corrupt, .corrupt, 'SHNS header does not match HnswConfig')
 	}
 	slots_u32 := r.read_u32() or { return map_codec_err(err) }
-	if slots_u32 > u32(cfg.max_slots) {
+	if u64(slots_u32) > u64(cfg.max_slots) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'SHNS slots exceed max_slots')
 	}
 	total_slots := int(slots_u32)
@@ -499,6 +518,14 @@ pub fn decode_hnsw_bytes(raw []u8, cfg HnswConfig) !HnswIndex {
 		if entry_slot < 0 || entry_slot >= total_slots || max_level < 0
 			|| max_level >= cfg.max_levels {
 			return errors.new_literal(err_corrupt, .corrupt, 'SHNS entry_slot or max_level out of bounds')
+		}
+		min_slot_bytes := u64(13) + u64(cfg.dim) * u64(8)
+		if u64(total_slots) > u64(r.remaining()) / min_slot_bytes {
+			return errors.new_literal(err_corrupt, .corrupt, 'SHNS slot count exceeds payload length')
+		}
+		entry_b := hnsw_entry_bytes(cfg.dim, cfg.m)
+		if u64(total_slots) > cfg.memory_budget_bytes / entry_b {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'SHNS exceeds memory_budget_bytes')
 		}
 	}
 

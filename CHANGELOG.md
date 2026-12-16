@@ -4,6 +4,54 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+- **`search.vector`:**
+  - Fix `vector.normalize_into` precision for subnormal inputs (`norm < 1e-290`,
+    such as `[5e-324, 5e-324]`) via overlap-safe, error-atomic power-of-two
+    (`2^1024`) rescaling so `.l2_normalize` always produces unit-norm vectors
+    that round-trip cleanly across `SVFL`, `SHNS`, and `SRBQ`.
+  - Stage all HNSW reciprocal neighbor prunings and RNG level draws before
+    publishing slots or edges (`commit_hnsw_locked`, `apply_planned_links`)
+    with unconditional `defer` cleanup, ensuring strict error-atomicity and
+    zero leaks on late reciprocal-pruning failures; when a tombstoned/replaced
+    entry reaches no live layer-0 nodes, replan from the highest-level live
+    slot to maintain graph connectivity and `SHNS` invariants.
+  - Enforce `zero_norm == .reject` cosine validation consistently across
+    `prepare_vec_into`, `HnswIndex`/`FlatIndex` insert and query paths (before
+    empty-graph/empty-filter short-circuits), and `SVFL`/`SHNS` decode.
+  - Bound HNSW query/construction allocations (`k`, `ef_search`,
+    `ef_construction`), saturate `adaptive_exact_cutoff` multiplication, add
+    periodic context cancellation and dense-filter iteration to
+    `.hnsw_with_fallback`, map `SVFL` container errors into `vector`'s error
+    range (`110310`), validate `dim <= max_u32`, and validate `SHNS`/`SVFL`
+    payload byte counts and memory budgets using overflow-safe `u64` math.
+- **`search.quantize`:**
+  - Preserve directional quantization codes for tiny residuals whose squared
+    norm `r2 = r_x * r_x` underflows to `0.0` (e.g. `1e-200`, keeping
+    `.dot_product` direction and magnitude intact) via `vector.normalize_into`
+    prior to FWHT and matching underflow-aware `SRBQ` validation (`sc == 0`
+    requires `r2 == 0 && all_zero_codes`; `r2 == 0` requires `sc * sc == 0`).
+  - Add overflow-safe norm and `math.is_finite` validation to
+    `RabitqIndex.estimate_distance_for_id` and `QuantizedIndex.search_adc`,
+    short-circuit `QuantizedIndex.nearest_filtered` on empty `allow_ids` after
+    query validation, enforce `.l2_normalize` unit-norm validation on `SRBQ`
+    `exact_rerank` raw vectors during `decode_rabitq_bytes` (note: snapshots
+    built by earlier versions from unrescaled subnormals must be rebuilt),
+    saturate `id_to_slot` capacity math, validate `dim <= max_u32`, and check
+    `SPQX` counts with `u64` arithmetic.
+- **`search.fuzzy`:**
+  - Fix `QGramIndex.upsert` error-atomicity under tight `memory_budget_bytes`
+    when replacing terms with repeated q-grams by reporting exact unique
+    posting counts from `count_reclaimable_keys` and checking duplicate `add`
+    prior to capacity bounds on `QGramIndex` and `DeleteIndex`.
+- **`search.fulltext`:**
+  - Enforce `query_limits.max_text_bytes` on `search_text` and
+    `search_text_filtered` prior to UTF-8 scanning, cap top-k heap allocations
+    by candidate count in both `.exact_total` and Block-Max WAND paths,
+    preflight the effective hash-map ceiling, eliminate signed `int` overflow
+    on large `max_docs`/`max_terms`/`max_tags` hash-table sizing and `SFTS`
+    count/length checks, and use `analyze_bytes` in
+    `try_extract_pure_or_terms`.
+
 ## 0.3.0
 
 - **`search.fuzzy` (`AC-58`, `AC-59`, `AC-60`, `AC-61`):**

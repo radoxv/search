@@ -263,12 +263,12 @@ pub fn decode_rabitq_bytes(raw []u8, cfg RabitqConfig) !RabitqIndex {
 		if sp != expected_sp {
 			return errors.new_literal(err_corrupt, .corrupt, 'SRBQ signed_pop disagrees with code popcount')
 		}
-		if r2 == 0.0 {
-			if sc != 0.0 || !all_zero_codes {
-				return errors.new_literal(err_corrupt, .corrupt, 'SRBQ zero-residual slot has non-zero scale or codes')
+		if sc == 0.0 {
+			if r2 != 0.0 || !all_zero_codes {
+				return errors.new_literal(err_corrupt, .corrupt, 'SRBQ zero-scale slot has non-zero r2 or codes')
 			}
-		} else if sc <= 0.0 {
-			return errors.new_literal(err_corrupt, .corrupt, 'SRBQ positive-residual slot has non-positive scale')
+		} else if r2 == 0.0 && sc * sc != 0.0 {
+			return errors.new_literal(err_corrupt, .corrupt, 'SRBQ zero-residual slot has non-underflowed scale')
 		}
 		if cfg.rerank == .exact_rerank {
 			for j in 0 .. dim {
@@ -278,13 +278,25 @@ pub fn decode_rabitq_bytes(raw []u8, cfg RabitqConfig) !RabitqIndex {
 				}
 				tmp_raw[j] = rv
 			}
-			if cfg.metric == .cosine {
+			if cfg.normalize == .l2_normalize || cfg.metric == .cosine {
 				rn := numeric.norm_l2(tmp_raw, .reject) or {
 					errors.destroy_error(err)
 					return errors.new_literal(err_corrupt, .corrupt, 'SRBQ exact_rerank vector norm invalid')
 				}
-				if (zn_flag == 1 && rn != 0.0) || (zn_flag == 0 && rn == 0.0) {
-					return errors.new_literal(err_corrupt, .corrupt, 'SRBQ zero_norm flag disagrees with raw vector norm')
+				if !math.is_finite(rn) {
+					return errors.new_literal(err_corrupt, .corrupt, 'SRBQ exact_rerank vector norm non-finite')
+				}
+				if rn == 0.0 {
+					if !(cfg.metric == .cosine && cfg.zero_norm == .max_distance && zn_flag == 1) {
+						return errors.new_literal(err_corrupt, .corrupt, 'SRBQ zero_norm flag disagrees with raw vector norm')
+					}
+				} else {
+					if zn_flag == 1 {
+						return errors.new_literal(err_corrupt, .corrupt, 'SRBQ zero_norm flag disagrees with raw vector norm')
+					}
+					if cfg.normalize == .l2_normalize && math.abs(rn - 1.0) > 1e-4 {
+						return errors.new_literal(err_corrupt, .corrupt, 'SRBQ exact_rerank vector is not unit-normalized')
+					}
 				}
 			}
 		}

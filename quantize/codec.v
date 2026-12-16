@@ -169,14 +169,19 @@ pub fn decode_bytes(raw []u8, cfg PqConfig) !QuantizedIndex {
 	if !is_trained && count_u32 > 0 {
 		return errors.new_literal(err_corrupt, .corrupt, 'untrained SPQX snapshot cannot contain vectors')
 	}
-	if count_u32 > u32(cfg.max_vectors) {
+	if u64(count_u32) > u64(cfg.max_vectors) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'SPQX count exceeds max_vectors')
 	}
 	count := int(count_u32)
 	subspaces := cfg.subspaces
 	cb_elems := if is_trained { cfg.centroids_per_subspace * cfg.dim } else { 0 }
-	expected_rem := cb_elems * 8 + count * (5 + subspaces)
-	if r.remaining() != expected_rem {
+	cb_rem_u64 := u64(cb_elems) * u64(8)
+	per_rec_u64 := u64(5) + u64(subspaces)
+	if u64(count) > 0 && per_rec_u64 > (max_u64 - cb_rem_u64) / u64(count) {
+		return errors.new_literal(err_corrupt, .corrupt, 'SPQX payload length overflow')
+	}
+	expected_rem_u64 := cb_rem_u64 + u64(count) * per_rec_u64
+	if u64(r.remaining()) != expected_rem_u64 {
 		return errors.new_literal(err_corrupt, .corrupt, 'SPQX payload length mismatch')
 	}
 	cb_bytes := if is_trained { pq_codebook_bytes(cfg) } else { u64(0) }

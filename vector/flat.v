@@ -21,7 +21,7 @@ fn new_flat_state(cfg FlatConfig) !&FlatState {
 		zero_norm: cfg.zero_norm
 	}
 	metric.validate()!
-	max_pow2 := next_pow2_at_least_4(cfg.max_vectors * 2)
+	max_pow2 := next_pow2_doubled(cfg.max_vectors)
 	init_pow2 := if max_pow2 < 16 { max_pow2 } else { 16 }
 	mut id_to_slot := hash.new_hash_map[u64, int](hash.HashMapConfig{
 		initial_cap:  init_pow2
@@ -178,7 +178,7 @@ fn prepare_flat_impl(mut st FlatState, id VectorId, vec []f64, is_upsert bool) !
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'flat index max_containers exceeded')
 	}
 	mut pvec := []f64{len: st.cfg.dim, cap: st.cfg.dim}
-	prepare_vec_into(vec, mut pvec, st.cfg.dim, st.cfg.normalize, st.cfg.zero_norm) or {
+	prepare_vec_into(vec, mut pvec, st.cfg.dim, st.cfg.metric, st.cfg.normalize, st.cfg.zero_norm) or {
 		unsafe { pvec.free() }
 		return err
 	}
@@ -531,7 +531,7 @@ fn (idx &FlatIndex) nearest_impl(ctx &bctx.Context, query []f64, k int, allow_id
 	defer {
 		unsafe { qbuf.free() }
 	}
-	prepare_vec_into(query, mut qbuf, dim, st.cfg.normalize, st.cfg.zero_norm)!
+	prepare_vec_into(query, mut qbuf, dim, st.cfg.metric, st.cfg.normalize, st.cfg.zero_norm)!
 	if st.cfg.metric == .cosine && st.cfg.zero_norm == .reject {
 		na := numeric.norm_l2(qbuf, .reject) or { return map_numeric_err(err) }
 		if na == 0.0 {
@@ -838,7 +838,7 @@ fn (idx &FlatIndex) nearest_batch_impl(ctx &bctx.Context, queries []f64, query_c
 		q_off := q * dim
 		src_q := unsafe { queries[q_off..q_off + dim] }
 		mut dst_q := unsafe { qbuf[q_off..q_off + dim] }
-		prepare_vec_into(src_q, mut dst_q, dim, st.cfg.normalize, st.cfg.zero_norm)!
+		prepare_vec_into(src_q, mut dst_q, dim, st.cfg.metric, st.cfg.normalize, st.cfg.zero_norm)!
 		if st.cfg.metric == .cosine {
 			na := numeric.norm_l2(dst_q, .reject) or { return map_numeric_err(err) }
 			if na == 0.0 && st.cfg.zero_norm == .reject {

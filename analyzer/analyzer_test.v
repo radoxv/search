@@ -800,3 +800,111 @@ fn test_concurrent_unicode_profile_analyzers_tsan() {
 	run_az_profile_tsan_workers(&err_cnt)
 	assert stdatomic.load_i64(&err_cnt) == 0
 }
+
+fn test_hardening_untrusted_utf8_nfd_nfkd_expansion_and_token_limits() ! {
+	// 1. Malformed UTF-8 matrix: overlong 2/3/4-byte, UTF-16 surrogates, > U+10FFFF,
+	//    truncated multi-byte sequences, and stray continuation bytes must all fail closed.
+	mut az := new_analyzer_with_profile(base_cfg(), .u18_0)!
+	defer {
+		az.destroy()
+	}
+	bad_cases := [
+		[u8(0xc0), 0xaf], // overlong '/'
+		[u8(0xe0), 0x80, 0xaf], // overlong 3-byte
+		[u8(0xf0), 0x80, 0x80, 0xaf], // overlong 4-byte
+		[u8(0xed), 0xa0, 0x80], // U+D800 surrogate
+		[u8(0xed), 0xbf, 0xbf], // U+DFFF surrogate
+		[u8(0xf4), 0x90, 0x80, 0x80], // U+110000 > U+10FFFF
+		[u8(0x80)], // stray continuation byte
+		[u8(0xe2), 0x82], // truncated 3-byte sequence
+		[u8(0xf0), 0x9f, 0x98], // truncated 4-byte sequence
+		[u8(0xff)], // invalid lead byte
+	]
+	defer {
+		unsafe {
+			for i in 0 .. bad_cases.len {
+				bad_cases[i].free()
+			}
+			(&array(&bad_cases)).free()
+		}
+	}
+	for raw in bad_cases {
+		if mut ts := az.analyze_bytes(raw) {
+			ts.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_invalid_utf8
+			errors.destroy_error(err)
+		}
+	}
+
+	// 2. NFKD expansion bomb: U+FDFA (3 UTF-8 bytes) expands to 33 bytes under NFKD.
+	//    Two copies (6 bytes <= max_input_bytes) expand to 66 bytes > max_output_bytes (40).
+	nfkd_cfg := AnalyzerConfig{
+		...base_cfg()
+		normalize:         .nfkd
+		max_input_bytes:   32
+		max_output_bytes:  40
+		max_combining_run: 16
+	}
+	mut az_nfkd := new_analyzer_with_profile(nfkd_cfg, .u18_0)!
+	defer {
+		az_nfkd.destroy()
+	}
+	// U+FDFA = EF B7 BA
+	fdfa2 := [u8(0xef), 0xb7, 0xba, 0xef, 0xb7, 0xba]
+	defer {
+		unsafe { fdfa2.free() }
+	}
+	if mut ts := az_nfkd.analyze_bytes(fdfa2) {
+		ts.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	// 3. NFD combining-run expansion: U+1F82 (ᾂ, 3 bytes) decomposes into α + 3 combining marks,
+	//    exceeding max_combining_run = 2 even though raw input contains 0 explicit combining marks!
+	nfd_cm_cfg := AnalyzerConfig{
+		...base_cfg()
+		normalize:         .nfd
+		max_combining_run: 2
+	}
+	mut az_nfd := new_analyzer_with_profile(nfd_cm_cfg, .u18_0)!
+	defer {
+		az_nfd.destroy()
+	}
+	// U+1F82 = E1 BE 82
+	u1f82 := [u8(0xe1), 0xbe, 0x82]
+	defer {
+		unsafe { u1f82.free() }
+	}
+	if mut ts := az_nfd.analyze_bytes(u1f82) {
+		ts.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	// 4. Huge token count strictly bounded by max_tokens_per_doc.
+	tok_lim_cfg := AnalyzerConfig{
+		...base_cfg()
+		max_tokens_per_doc: 8
+	}
+	mut az_lim := new_analyzer(tok_lim_cfg)!
+	defer {
+		az_lim.destroy()
+	}
+	if mut ts := az_lim.analyze('t1 t2 t3 t4 t5 t6 t7 t8 t9') {
+		ts.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	mut ts_ok := az_lim.analyze('t1 t2 t3 t4 t5 t6 t7 t8')!
+	assert ts_ok.len() == 8
+	ts_ok.destroy()
+}
