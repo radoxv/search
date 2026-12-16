@@ -66,6 +66,7 @@ pub enum PositionsPolicy { unset, term_freq_only, with_positions }
 pub enum IdfMode { unset, lucene_non_negative, robertson_classic }
 pub enum TieBreakPolicy { unset, doc_id_asc, doc_id_desc }
 pub enum MultiTermMode { unset, all_terms, any_term }
+pub enum CountMode { exact_total, top_k_upper_bound }
 pub enum ScoreThresholdMode { unset, none_threshold, min_score }
 pub enum QueryKind { unset, term_q, phrase_q, tag_q, and_q, or_q, not_q }
 
@@ -118,9 +119,10 @@ pub fn (c IndexConfig) validate() !
 
 pub struct SearchOptions {
 pub:
-	top_k     int
-	threshold ScoreThresholdMode
-	min_score f64
+	top_k      int
+	threshold  ScoreThresholdMode
+	min_score  f64
+	count_mode CountMode // defaults to .exact_total; .top_k_upper_bound enables Block-Max WAND
 }
 pub fn (o SearchOptions) validate() !
 
@@ -134,7 +136,9 @@ pub:
 pub struct SearchResult { ... }
 pub fn (r &SearchResult) is_valid() bool
 pub fn (r &SearchResult) len() int
-pub fn (r &SearchResult) total_matched() int // post-threshold match count
+pub fn (r &SearchResult) total_matched() int // exact count (.exact_total) or guaranteed upper bound (.top_k_upper_bound)
+pub fn (r &SearchResult) is_total_matched_exact() bool
+pub fn (r &SearchResult) docs_evaluated() int
 pub fn (r &SearchResult) snapshot_rev() u64
 pub fn (r &SearchResult) at(index int) !SearchHit
 pub fn (r &SearchResult) hits_view() []SearchHit

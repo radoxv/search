@@ -1218,7 +1218,9 @@ fn (q &QuantizedIndex) search_adc(ctx &bctx.Context, query []f64, k int, use_fil
 
 	if st.live_count == 0 {
 		empty := []vector.Neighbor{}
-		return vector.new_search_result(empty, 0) or { return map_pq_vec_err(err) }
+		return vector.new_search_result_with_plan(empty, 0, .quantized_approx) or {
+			return map_pq_vec_err(err)
+		}
 	}
 
 	subspaces := st.cfg.subspaces
@@ -1332,7 +1334,9 @@ fn (q &QuantizedIndex) search_adc(ctx &bctx.Context, query []f64, k int, use_fil
 	for i := out_len - 1; i >= 0; i-- {
 		out[i] = pq_heap_pop(mut heap, st.cfg.tie_break)
 	}
-	return vector.new_search_result(out, visited) or { return map_pq_vec_err(err) }
+	return vector.new_search_result_with_plan(out, visited, .quantized_approx) or {
+		return map_pq_vec_err(err)
+	}
 }
 
 // nearest performs Asymmetric Distance Computation (ADC) top-k retrieval.

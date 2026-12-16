@@ -182,6 +182,14 @@ pub enum MultiTermMode {
 	any_term
 }
 
+// CountMode selects exact post-threshold match counting (.exact_total, default) vs
+// Block-Max WAND top-k retrieval (.top_k_upper_bound) with an explicit upper bound on
+// total_matched(). Default .exact_total preserves 100% existing contract parity.
+pub enum CountMode {
+	exact_total
+	top_k_upper_bound
+}
+
 // QueryKind identifies a node in the flat boolean/phrase/tag Query AST.
 // Zero value .unset fails closed.
 pub enum QueryKind {
@@ -374,16 +382,17 @@ pub fn (c IndexConfig) validate() ! {
 	}
 }
 
-// SearchOptions configures top-k cap and explicit score threshold policy.
-// Zero value fails closed because threshold == .unset.
+// SearchOptions configures top-k cap, explicit score threshold policy, and match count mode.
+// Zero value fails closed because threshold == .unset; count_mode defaults to .exact_total.
 pub struct SearchOptions {
 pub:
-	top_k     int
-	threshold ScoreThresholdMode
-	min_score f64
+	top_k      int
+	threshold  ScoreThresholdMode
+	min_score  f64
+	count_mode CountMode
 }
 
-// validate checks top_k >= 1, explicit threshold mode, and consistent min_score.
+// validate checks top_k >= 1, explicit threshold mode, consistent min_score, and valid count_mode.
 pub fn (o SearchOptions) validate() ! {
 	if o.top_k < 1 {
 		return errors.new_literal(err_invalid_query, .invalid_input, 'top_k must be >= 1')
@@ -396,6 +405,9 @@ pub fn (o SearchOptions) validate() ! {
 	}
 	if o.threshold == .none_threshold && o.min_score != 0.0 {
 		return errors.new_literal(err_invalid_query, .invalid_input, 'min_score must be 0 when threshold is none_threshold')
+	}
+	if o.count_mode != .exact_total && o.count_mode != .top_k_upper_bound {
+		return errors.new_literal(err_invalid_query, .invalid_input, 'invalid count_mode')
 	}
 }
 
@@ -413,6 +425,8 @@ pub struct SearchResult {
 mut:
 	hits        []SearchHit
 	matched     int
+	evaluated   int
+	exact_count bool
 	rev         u64
 	initialized bool
 }
@@ -430,12 +444,30 @@ pub fn (r &SearchResult) len() int {
 	return r.hits.len
 }
 
-// total_matched returns the total number of documents matching the query before top_k truncation.
+// total_matched returns the total number of documents matching the query before top_k truncation
+// when is_total_matched_exact() is true, or a guaranteed upper bound when Block-Max WAND skipped blocks.
 pub fn (r &SearchResult) total_matched() int {
 	if !r.initialized {
 		return 0
 	}
 	return r.matched
+}
+
+// is_total_matched_exact reports whether total_matched() is an exact post-threshold count
+// (.exact_total or non-skipping path) vs an upper bound (.top_k_upper_bound with BMW skipping).
+pub fn (r &SearchResult) is_total_matched_exact() bool {
+	if !r.initialized {
+		return false
+	}
+	return r.exact_count
+}
+
+// docs_evaluated returns the number of candidate documents whose BM25 scores were evaluated.
+pub fn (r &SearchResult) docs_evaluated() int {
+	if !r.initialized {
+		return 0
+	}
+	return r.evaluated
 }
 
 // snapshot_rev returns the index revision observed when this result was computed.
@@ -475,6 +507,8 @@ pub fn (mut r SearchResult) destroy() {
 	}
 	r.hits = []SearchHit{}
 	r.matched = 0
+	r.evaluated = 0
+	r.exact_count = false
 	r.rev = 0
 	r.initialized = false
 }

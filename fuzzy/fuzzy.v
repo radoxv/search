@@ -34,6 +34,7 @@ pub const err_invalid_utf8 = 110509
 pub const err_canceled = 110510
 pub const err_deadline_exceeded = 110511
 pub const err_invalid_context = 110512
+pub const err_unsupported_metric = 110513
 
 // TermId uniquely identifies a vocabulary entry in a fuzzy.Index (0 is invalid).
 pub type TermId = u32
@@ -322,6 +323,8 @@ mut:
 	active_lease        resources.Lease
 	has_active_lease    bool
 	used_bytes          u64
+	aux_bytes           u64
+	cluster_epoch       u64
 	cluster_bytes       u64
 	dead_term_bytes     u64
 	dead_sym_bytes      u64
@@ -412,7 +415,11 @@ fn alloc_budget(limit_bytes u64) !resources.Budget {
 }
 
 fn sync_active_lease_locked(mut d FuzzyData, new_used_bytes u64) ! {
-	if new_used_bytes == 0 {
+	if new_used_bytes > max_u64 - d.aux_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'fuzzy memory_budget_bytes overflow')
+	}
+	total_bytes := new_used_bytes + d.aux_bytes
+	if total_bytes == 0 {
 		if d.has_active_lease {
 			d.active_lease.close()
 			d.has_active_lease = false
@@ -420,7 +427,7 @@ fn sync_active_lease_locked(mut d FuzzyData, new_used_bytes u64) ! {
 		d.used_bytes = 0
 		return
 	}
-	if d.has_active_lease && d.active_lease.amount() == new_used_bytes {
+	if d.has_active_lease && d.active_lease.amount() == total_bytes {
 		d.used_bytes = new_used_bytes
 		return
 	}
@@ -428,13 +435,23 @@ fn sync_active_lease_locked(mut d FuzzyData, new_used_bytes u64) ! {
 		d.active_lease.close()
 		d.has_active_lease = false
 	}
-	lease := d.budget.acquire(new_used_bytes) or {
+	lease := d.budget.acquire(total_bytes) or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'fuzzy memory_budget_bytes exceeded')
 	}
 	d.active_lease = lease
 	d.has_active_lease = true
 	d.used_bytes = new_used_bytes
+}
+
+fn sync_aux_bytes_locked(mut d FuzzyData, new_aux_bytes u64) ! {
+	prev_aux := d.aux_bytes
+	d.aux_bytes = new_aux_bytes
+	sync_active_lease_locked(mut d, d.used_bytes) or {
+		d.aux_bytes = prev_aux
+		sync_active_lease_locked(mut d, d.used_bytes) or { errors.destroy_error(err) }
+		return err
+	}
 }
 
 fn slot_footprint_bytes(unit UnitKind, byte_len int, unit_len int) u64 {
@@ -659,6 +676,7 @@ fn reset_clusters_empty_locked(mut d FuzzyData) {
 	d.cluster_buf.clear()
 	d.clusters.clear()
 	d.cluster_bytes = 0
+	d.cluster_epoch++
 }
 
 fn rebuild_slot_graphemes_into(d &FuzzyData, tb []u8, mut next_buf []u8, mut next_clusters []ClusterEntry, mut next_buckets hash.HashMap[u64, int], mut next_sym []u32, mut new_cl_bytes &u64) ! {
@@ -807,6 +825,7 @@ fn rebuild_live_clusters_locked(mut d FuzzyData) ! {
 	d.sym_buf = next_sym
 	d.dead_sym_bytes = 0
 	d.cluster_bytes = new_cl_bytes
+	d.cluster_epoch++
 	ok = true
 	sync_active_lease_locked(mut d, live_slot_bytes + new_cl_bytes)!
 }
@@ -952,7 +971,89 @@ fn commit_graphemes_locked(mut d FuzzyData, tb []u8, g_spans []SpanPair, mut sym
 	}
 }
 
+fn extract_slot_syms_into(d &FuzzyData, slot_idx int, mut out []u32) {
+	out.clear()
+	sl := d.slots[slot_idx]
+	if d.unit == .bytes {
+		for i in 0 .. sl.byte_len {
+			out << u32(d.term_buf[sl.byte_off + i])
+		}
+	} else {
+		for i in 0 .. sl.unit_len {
+			out << d.sym_buf[sl.sym_off + i]
+		}
+	}
+}
+
+// preview_analyzed_unit_len validates UTF-8 and analyzes raw_term once to return its exact
+// post-normalization symbol count (capped by max_term_units), preventing Unicode expansion
+// (e.g. NFD) from underestimating auxiliary index capacity or memory budget during preflight.
+fn preview_analyzed_unit_len(d &FuzzyData, raw_term string) !int {
+	_ = ctext.view(raw_term) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_utf8, .invalid_input, 'invalid UTF-8 in fuzzy term')
+	}
+	if raw_term == '' {
+		return errors.new_literal(err_invalid_query, .invalid_input, 'fuzzy term must not be empty')
+	}
+	mut ts := d.az.analyze(raw_term) or { return map_analyzer_err(err) }
+	defer {
+		ts.destroy()
+	}
+	if ts.len() == 0 {
+		return errors.new_literal(err_invalid_query, .invalid_input, 'fuzzy term produced zero analyzed tokens')
+	}
+	if ts.len() > 1 {
+		return errors.new_literal(err_invalid_query, .invalid_input, 'fuzzy term must analyze to a single token')
+	}
+	tb := ts.term_bytes(0) or { return map_analyzer_err(err) }
+	if tb.len == 0 {
+		return errors.new_literal(err_invalid_query, .invalid_input, 'analyzed fuzzy term is empty')
+	}
+	match d.unit {
+		.bytes {
+			if tb.len > d.max_term_units {
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'term unit length exceeds max_term_units')
+			}
+			return tb.len
+		}
+		.codepoints {
+			tv := ctext.view_bytes(tb) or { return map_text_err(err) }
+			mut it := tv.codepoints()
+			mut cnt := 0
+			for {
+				_ = it.next() or { break }
+				cnt++
+				if cnt > d.max_term_units {
+					return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'term unit length exceeds max_term_units')
+				}
+			}
+			return cnt
+		}
+		.graphemes {
+			tv := ctext.view_bytes(tb) or { return map_text_err(err) }
+			mut it := tv.graphemes_with_profile(d.profile) or { return map_text_err(err) }
+			mut cnt := 0
+			for {
+				_ = it.next() or { break }
+				cnt++
+				if cnt > d.max_term_units {
+					return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'term unit length exceeds max_term_units')
+				}
+			}
+			return cnt
+		}
+		.unset {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'fuzzy unit kind is unset')
+		}
+	}
+}
+
 fn add_or_upsert_locked(mut st FuzzyState, term_id TermId, raw_term string, is_upsert bool) ! {
+	_ = add_or_upsert_slot_locked(mut st, term_id, raw_term, is_upsert, u64(0))!
+}
+
+fn add_or_upsert_slot_locked(mut st FuzzyState, term_id TermId, raw_term string, is_upsert bool, extra_aux_bytes u64) !int {
 	if st.closed {
 		return errors.new_literal(err_closed, .closed, 'fuzzy index is closed')
 	}
@@ -1045,7 +1146,14 @@ fn add_or_upsert_locked(mut st FuzzyState, term_id TermId, raw_term string, is_u
 	}
 	mut add_bytes := slot_footprint_bytes(d.unit, tb.len, unit_len) + new_cluster_bytes
 	mut base_used := if d.used_bytes >= old_bytes { d.used_bytes - old_bytes } else { u64(0) }
-	if d.unit == .graphemes && (base_used > max_u64 - add_bytes || base_used + add_bytes > d.memory_budget_bytes) {
+	mut aux_need := if d.aux_bytes > max_u64 - extra_aux_bytes {
+		max_u64
+	} else {
+		d.aux_bytes + extra_aux_bytes
+	}
+	if d.unit == .graphemes && (base_used > max_u64 - add_bytes
+		|| base_used + add_bytes > max_u64 - aux_need
+		|| base_used + add_bytes + aux_need > d.memory_budget_bytes) {
 		// Reclaim unused clusters from earlier removes/upserts before failing budget check.
 		rebuild_live_clusters_locked(mut d)!
 		unit_len, new_cluster_count, new_cluster_bytes = encode_graphemes_spans_into(d,
@@ -1060,7 +1168,8 @@ fn add_or_upsert_locked(mut st FuzzyState, term_id TermId, raw_term string, is_u
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'fuzzy memory usage overflow')
 	}
 	new_used := base_used + add_bytes
-	if new_used > d.memory_budget_bytes {
+	if new_used > max_u64 - d.aux_bytes || new_used + d.aux_bytes > max_u64 - extra_aux_bytes
+		|| new_used + d.aux_bytes + extra_aux_bytes > d.memory_budget_bytes {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'fuzzy memory_budget_bytes exceeded')
 	}
 
@@ -1153,6 +1262,7 @@ fn add_or_upsert_locked(mut st FuzzyState, term_id TermId, raw_term string, is_u
 
 	maybe_compact_arenas_locked(mut d)
 	st.rev++
+	return target_slot
 }
 
 // Index is a ref-counted, mutex-protected exact top-k fuzzy term index with a single
@@ -1264,32 +1374,14 @@ pub fn (mut idx Index) upsert(term_id TermId, raw_term string) ! {
 	add_or_upsert_locked(mut st, term_id, raw_term, true)!
 }
 
-// remove deletes term_id from the vocabulary, returning RemoveResult{ removed: true } if present.
-pub fn (mut idx Index) remove(term_id TermId) !RemoveResult {
-	if !idx.initialized || idx.state == unsafe { nil } {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'fuzzy index is uninitialized')
-	}
-	if term_id == 0 {
-		return errors.new_literal(err_invalid_term_id, .invalid_input, 'term_id must be non-zero')
-	}
-	mut st := idx.state
-	st.mtx.lock()
-	defer {
-		st.mtx.unlock()
-	}
+fn remove_slot_locked(mut st FuzzyState, term_id TermId) !int {
 	if st.closed {
 		return errors.new_literal(err_closed, .closed, 'fuzzy index is closed')
 	}
 	mut d := &st.data
-	slot_idx := d.id_map.get(u64(term_id)) or {
-		return RemoveResult{
-			removed: false
-		}
-	}
+	slot_idx := d.id_map.get(u64(term_id)) or { return -1 }
 	if !d.slots[slot_idx].live {
-		return RemoveResult{
-			removed: false
-		}
+		return -1
 	}
 	old_bytes := slot_footprint_bytes(d.unit, d.slots[slot_idx].byte_len, d.slots[slot_idx].unit_len)
 	d.dead_term_bytes += u64(d.slots[slot_idx].byte_len) + u64(1)
@@ -1304,8 +1396,25 @@ pub fn (mut idx Index) remove(term_id TermId) !RemoveResult {
 	sync_active_lease_locked(mut d, next_used)!
 	maybe_compact_arenas_locked(mut d)
 	st.rev++
+	return slot_idx
+}
+
+// remove deletes term_id from the vocabulary, returning RemoveResult{ removed: true } if present.
+pub fn (mut idx Index) remove(term_id TermId) !RemoveResult {
+	if !idx.initialized || idx.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'fuzzy index is uninitialized')
+	}
+	if term_id == 0 {
+		return errors.new_literal(err_invalid_term_id, .invalid_input, 'term_id must be non-zero')
+	}
+	mut st := idx.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	removed_slot := remove_slot_locked(mut st, term_id)!
 	return RemoveResult{
-		removed: true
+		removed: removed_slot >= 0
 	}
 }
 

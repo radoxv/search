@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "search-vector"
-intent = "Verify explicit L2/L2-squared/cosine/dot-product Metric distance and zero-norm policies, exact FlatIndex brute-force nearest-neighbor tie-break, filtered search, and nearest_into, HnswIndex recall@k against FlatIndex, filtered HNSW allow-list enforcement, tombstone deletion routing and compact(), dimension/NaN/duplicate/budget error atomicity, SHNS storage.Store persistence and corruption rejection, and zero-value/unset/ef/canceled-context fail-closed in search.vector."
+intent = "Verify explicit L2/L2-squared/cosine/dot-product Metric distance and zero-norm policies, exact FlatIndex brute-force nearest-neighbor tie-break, filtered search, nearest_into, and bit-exact cache-tiled batched nearest_batch/nearest_batch_filtered with pre-validation, HnswIndex recall@k against FlatIndex, adaptive selectivity-aware filtered Flat vs HNSW planning, tombstone deletion routing and compact(), dimension/NaN/duplicate/budget error atomicity, SHNS storage.Store persistence and corruption rejection, and zero-value/unset/ef/canceled-context fail-closed in search.vector."
 
 [use]
 profile = "search-api@1"
@@ -140,6 +140,34 @@ then.category = "invalid_input"
 then.int_output = 110301
 then.int_secondary = 110311
 then.int_tertiary = 110313
+
+[cases.vector-flat-batched-nearest-bit-exact-and-prevalidate]
+at = ["unit"]
+writes = []
+when.operation = "flat_batched_bit_exact"
+when.int_input = 32
+when.int_arg = 8
+when.int_limit = 5
+then.ok = false
+then.error_code = "110308"
+then.category = "invalid_input"
+then.int_output = 110309
+then.int_secondary = 8
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.vector-hnsw-adaptive-filtered-selector-and-exact-parity]
+at = ["unit"]
+writes = []
+when.operation = "hnsw_adaptive_selector"
+when.int_input = 160
+when.int_limit = 5
+then.ok = true
+then.error_code = ""
+then.int_output = 110311
+then.int_secondary = 5
+then.bool_output = true
+then.bool_secondary = true
 
 [approval]
 behavior_ref = "dr2b:c746c6c0227b"

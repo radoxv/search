@@ -584,3 +584,127 @@ fn test_law_ac63_positional_skip_intersection_matches_linear_oracle() ! {
 		check_ac63_phrase_against_oracle(&idx, &az, &bg, doc_raw_tokens, phrase)!
 	}
 }
+
+// Direct block-bound oracle + randomized bit-exact BMW differential test across BM25 parameter
+// corners (k1 in {0.0, 0.8, 1.2, 2.0}, b in {0.0, 0.75, 1.0}) and both tie-break policies.
+fn test_law_bmw_block_bounds_and_bit_exact_topk_parity() ! {
+	bg := bctx.background()
+	k1s := [0.0, 0.8, 1.2, 2.0]
+	bs := [0.0, 0.75, 1.0]
+	ties := [TieBreakPolicy.doc_id_asc, .doc_id_desc]
+	vocab := ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']
+	defer {
+		unsafe {
+			(&array(&k1s)).free()
+			(&array(&bs)).free()
+			(&array(&ties)).free()
+			(&array(&vocab)).free()
+		}
+	}
+	for k1 in k1s {
+		for b in bs {
+			for tie in ties {
+				mut cfg := law_cfg()
+				cfg = IndexConfig{
+					...cfg
+					bm25:      Bm25Params{
+						k1:       k1
+						b:        b
+						idf_mode: .lucene_non_negative
+					}
+					tie_break: tie
+					max_docs:  512
+					max_terms: 256
+				}
+				mut idx := new_index(cfg)!
+				mut rng := random.seeded(random.seed_from_u64(0xac62_1001), .pcg32_v1)!
+				for d := 1; d <= 260; d++ {
+					n_tok := 1 + int(rng.next_u64_bounded(16)!)
+					mut buf := []u8{cap: 64}
+					unsafe { buf.flags.set(.noslices) }
+					for ti in 0 .. n_tok {
+						w := vocab[int(rng.next_u64_bounded(u64(vocab.len)) or {
+							unsafe { buf.free() }
+							return err
+						})]
+						if ti > 0 {
+							buf << u8(` `)
+						}
+						for ch in 0 .. w.len {
+							buf << w[ch]
+						}
+					}
+					body := buf.bytestr()
+					unsafe { buf.free() }
+					idx.add(Document{ id: DocId(d), body: body }) or {
+						unsafe { body.free() }
+						return err
+					}
+					unsafe { body.free() }
+				}
+				// Apply middle upsert & delete to verify block rebuild invariants.
+				idx.upsert(Document{ id: 129, body: 'a a a b b' })!
+				_ = idx.remove(65)!
+				// Verify EVERY single posting block's conservative upper bound >= true max BM25!
+				idx.state.mtx.lock()
+				bounds_ok := idx.state.data.verify_all_block_bounds()!
+				idx.state.mtx.unlock()
+				assert bounds_ok == 1
+
+				mut snap := idx.snapshot()!
+				queries := ['a b', 'a b c d', 'c d e f g']
+				for q in queries {
+					mut r_ex := snap.search_text(&bg, q, .any_term, SearchOptions{
+						top_k:      8
+						threshold:  .none_threshold
+						count_mode: .exact_total
+					}) or {
+						unsafe { (&array(&queries)).free() }
+						snap.destroy()
+						idx.destroy()
+						return err
+					}
+					mut r_bm := snap.search_text(&bg, q, .any_term, SearchOptions{
+						top_k:      8
+						threshold:  .none_threshold
+						count_mode: .top_k_upper_bound
+					}) or {
+						r_ex.destroy()
+						unsafe { (&array(&queries)).free() }
+						snap.destroy()
+						idx.destroy()
+						return err
+					}
+					assert r_bm.total_matched() >= r_ex.total_matched()
+					assert r_ex.len() == r_bm.len()
+					for i in 0 .. r_ex.len() {
+						he := r_ex.at(i) or {
+							r_bm.destroy()
+							r_ex.destroy()
+							unsafe { (&array(&queries)).free() }
+							snap.destroy()
+							idx.destroy()
+							return err
+						}
+						hb := r_bm.at(i) or {
+							r_bm.destroy()
+							r_ex.destroy()
+							unsafe { (&array(&queries)).free() }
+							snap.destroy()
+							idx.destroy()
+							return err
+						}
+						assert he.doc_id == hb.doc_id
+						assert he.matched_terms == hb.matched_terms
+						assert math.f64_bits(he.score) == math.f64_bits(hb.score)
+					}
+					r_bm.destroy()
+					r_ex.destroy()
+				}
+				unsafe { (&array(&queries)).free() }
+				snap.destroy()
+				idx.destroy()
+			}
+		}
+	}
+}

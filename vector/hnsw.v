@@ -1318,6 +1318,121 @@ pub fn (idx &HnswIndex) stats() HnswStats {
 	}
 }
 
+// adaptive_exact_cutoff computes the exact-scan candidate threshold for adaptive filtered
+// HNSW search without allocating any intersection bitmap. Strictly bounded by HNSW graph
+// work O(ef_search * m) (never scaling linearly with huge live_n) so large graphs stay bounded.
+fn adaptive_exact_cutoff(live_n u64, ef_search int, m int) u64 {
+	graph_work := u64(ef_search) * u64(if m > 2 { m } else { 2 })
+	mut cut := if graph_work > u64(128) { graph_work } else { u64(128) }
+	if live_n < cut {
+		cut = live_n
+	}
+	return cut
+}
+
+fn (st &HnswState) exact_filtered_scan_locked(ctx &bctx.Context, qbuf []f64, k int, allow_ids &bitset.Bitmap) !SearchResult {
+	max_cmp := if st.cfg.tie_break == .id_asc { cmp_slot_max_asc } else { cmp_slot_max_desc }
+	mut heap := tree.new_heap[SlotCand](tree.HeapConfig{
+		initial_cap: k
+		max_cap:     k
+	}, max_cmp)!
+	defer {
+		heap.destroy()
+	}
+	allow_card := allow_ids.cardinality()
+	live_n := u64(st.live_count)
+	mut visited := 0
+	mut checked := 0
+
+	if allow_card <= live_n {
+		// Sparse filter: iterate allow_ids directly in O(|allow_ids|), zero bitmap allocation.
+		mut it := allow_ids.iter()
+		for {
+			aid := it.next() or { break }
+			checked++
+			if (checked & 255) == 0 {
+				check_ctx(ctx)!
+			}
+			if aid == 0 {
+				continue
+			}
+			if slot := st.id_to_slot.get(u64(aid)) {
+				if st.slot_tombstones.contains(u32(slot)) {
+					continue
+				}
+				d := st.slot_dist(qbuf, slot)!
+				visited++
+				sc := SlotCand{
+					slot: slot
+					dist: d
+					id:   VectorId(aid)
+				}
+				if heap.len() < k {
+					heap.push(sc)!
+				} else if w := heap.peek() {
+					cmp_v := if st.cfg.tie_break == .id_asc {
+						cmp_slot_min_asc(sc, w)
+					} else {
+						cmp_slot_min_desc(sc, w)
+					}
+					if cmp_v < 0 {
+						_ = heap.replace_top(sc)!
+					}
+				}
+			}
+		}
+	} else {
+		// Large allow_ids bitmap over smaller live index: iterate live slots directly.
+		for slot in 0 .. st.total_slots {
+			if (slot & 255) == 255 {
+				check_ctx(ctx)!
+			}
+			if st.slot_tombstones.contains(u32(slot)) {
+				continue
+			}
+			vid := st.slot_ids[slot]
+			if !allow_ids.contains(u32(vid)) {
+				continue
+			}
+			d := st.slot_dist(qbuf, slot)!
+			visited++
+			sc := SlotCand{
+				slot: slot
+				dist: d
+				id:   vid
+			}
+			if heap.len() < k {
+				heap.push(sc)!
+			} else if w := heap.peek() {
+				cmp_v := if st.cfg.tie_break == .id_asc {
+					cmp_slot_min_asc(sc, w)
+				} else {
+					cmp_slot_min_desc(sc, w)
+				}
+				if cmp_v < 0 {
+					_ = heap.replace_top(sc)!
+				}
+			}
+		}
+	}
+
+	n := heap.len()
+	mut out := []Neighbor{len: n, cap: n}
+	defer {
+		unsafe { out.free() }
+	}
+	for i := n - 1; i >= 0; i-- {
+		if popped := heap.pop() {
+			out[i] = Neighbor{
+				id:       popped.id
+				distance: popped.dist
+			}
+		}
+	}
+	sort_neighbors_asc(mut out, st.cfg.tie_break)
+	return new_search_result_with_plan(out, visited, .exact_flat)
+}
+
 fn (idx &HnswIndex) nearest_impl(ctx &bctx.Context, query []f64, k int, allow_ids &bitset.Bitmap, check_filter bool, opts HnswSearchOptions) !SearchResult {
 	if !idx.initialized || idx.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
@@ -1345,7 +1460,28 @@ fn (idx &HnswIndex) nearest_impl(ctx &bctx.Context, query []f64, k int, allow_id
 	}
 	prepare_vec_into(query, mut qbuf, dim, st.cfg.normalize, st.cfg.zero_norm)!
 	if st.live_count == 0 || st.entry_slot < 0 || (check_filter && allow_ids.cardinality() == 0) {
-		return new_search_result([]Neighbor{}, 0)
+		return new_search_result_with_plan([]Neighbor{}, 0, .exact_flat)
+	}
+	if check_filter {
+		mut use_exact := false
+		if opts.filter_plan == .force_exact {
+			use_exact = true
+		} else if opts.filter_plan == .adaptive {
+			allow_card := allow_ids.cardinality()
+			live_n := u64(st.live_count)
+			est_allowed := if allow_card < live_n { allow_card } else { live_n }
+			cutoff := if opts.exact_filter_threshold > 0 {
+				u64(opts.exact_filter_threshold)
+			} else {
+				adaptive_exact_cutoff(live_n, opts.ef_search, st.cfg.m)
+			}
+			if est_allowed <= cutoff {
+				use_exact = true
+			}
+		}
+		if use_exact {
+			return st.exact_filtered_scan_locked(ctx, qbuf, k, allow_ids)
+		}
 	}
 	mut cur_ep := st.entry_slot
 	for l := st.max_level; l >= 1; l-- {
@@ -1421,7 +1557,7 @@ fn (idx &HnswIndex) nearest_impl(ctx &bctx.Context, query []f64, k int, allow_id
 			}
 		}
 		sort_neighbors_asc(mut out, st.cfg.tie_break)
-		return new_search_result(out, visited)
+		return new_search_result_with_plan(out, visited, .hnsw_with_fallback)
 	}
 
 	out_n := if cands.len < k { cands.len } else { k }
@@ -1435,7 +1571,7 @@ fn (idx &HnswIndex) nearest_impl(ctx &bctx.Context, query []f64, k int, allow_id
 			distance: cands[i].dist
 		}
 	}
-	return new_search_result(out, visited)
+	return new_search_result_with_plan(out, visited, .hnsw_graph)
 }
 
 // nearest performs approximate top-k HNSW search requiring opts.ef_search >= k.

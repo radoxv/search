@@ -546,6 +546,179 @@ fn run_quantize_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				samples.free()
 			}
 		}
+		'rabitq_train_and_rerank' {
+			n_vecs := int(ctx.when_int(case_id, 'int_input')!)
+			dim := int(ctx.when_int(case_id, 'int_arg')!)
+			k := int(ctx.when_int(case_id, 'int_limit')!)
+			cfg_rr := quantize.RabitqConfig{
+				dim:                 dim
+				metric:              .l2_squared
+				fp_mode:             .approx
+				normalize:           .raw
+				zero_norm:           .reject
+				tie_break:           .id_asc
+				rerank:              .exact_rerank
+				max_vectors:         n_vecs + 8
+				max_containers:      16
+				memory_budget_bytes: 4194304
+				seed:                random.Seed{ lo: 67, hi: 68 }
+				rng_algo:            .pcg32_v1
+				checksum:            .crc32c
+			}
+			mut rb := quantize.new_rabitq_index(cfg_rr)!
+			mut probe_v := []f64{len: dim, cap: dim, init: 1.0}
+			if _ := rb.add(1, probe_v) {
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			mut rng := random.seeded(random.Seed{ lo: 71, hi: 72 }, .pcg32_v1)!
+			mut centers := []f64{len: 6 * dim, cap: 6 * dim}
+			mut data := []f64{len: n_vecs * dim, cap: n_vecs * dim}
+			for i in 0 .. 6 * dim {
+				centers[i] = rng.uniform_f64(-2.0, 2.0)!
+			}
+			for i in 0 .. n_vecs {
+				c := i % 6
+				for j in 0 .. dim {
+					data[i * dim + j] = centers[c * dim + j] + rng.uniform_f64(-0.25, 0.25)!
+				}
+			}
+			unsafe { centers.free() }
+			_ = rb.train(&bg, data)!
+			if mut bad := rb.nearest(&bg, probe_v, k, quantize.RabitqSearchOptions{
+				rerank_k: k - 1
+			})
+			{
+				bad.destroy()
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			unsafe { probe_v.free() }
+			mut flat := vector.new_flat_index(vector.FlatConfig{
+				dim:                 dim
+				metric:              .l2_squared
+				fp_mode:             .approx
+				normalize:           .raw
+				zero_norm:           .reject
+				tie_break:           .id_asc
+				max_vectors:         n_vecs + 8
+				max_containers:      16
+				memory_budget_bytes: 4194304
+				checksum:            .crc32c
+			})!
+			for i in 0 .. n_vecs {
+				v := unsafe { data[i * dim..(i + 1) * dim] }
+				flat.add(vector.VectorId(i + 1), v)!
+				rb.add(vector.VectorId(i + 1), v)!
+			}
+			mut rec_sum := 0.0
+			for qi in 0 .. 10 {
+				qv := unsafe { data[qi * dim..(qi + 1) * dim] }
+				mut rf := flat.nearest(&bg, qv, k)!
+				mut rr := rb.nearest(&bg, qv, k, quantize.RabitqSearchOptions{ rerank_k: 40 })!
+				rec_sum += vector.recall_at_k(rr.neighbors_view(), rf.neighbors_view(), k)!
+				rf.destroy()
+				rr.destroy()
+			}
+			bool_out = rec_sum / 10.0 >= 0.90
+			mut allow := bitset.new_bitmap(bitset.BitmapConfig{ max_containers: 8 })!
+			for id := 2; id <= 40; id += 2 {
+				_ = allow.add(u32(id))!
+			}
+			q0 := unsafe { data[0..dim] }
+			mut rfilt := rb.nearest_filtered(&bg, q0, 5, &allow, quantize.RabitqSearchOptions{
+				rerank_k: 20
+			})!
+			mut all_ok := rfilt.len() == 5
+			for nb in rfilt.neighbors_view() {
+				if !allow.contains(u32(nb.id)) {
+					all_ok = false
+				}
+			}
+			rm := rb.remove(2)!
+			bool_sec = all_ok && rm.removed && !rb.contains(2)
+			rfilt.destroy()
+			allow.destroy()
+			flat.destroy()
+			rb.destroy()
+			unsafe { data.free() }
+		}
+		'rabitq_srbq_roundtrip_corrupt' {
+			cfg := quantize.RabitqConfig{
+				dim:                 16
+				metric:              .l2_squared
+				fp_mode:             .approx
+				normalize:           .raw
+				zero_norm:           .reject
+				tie_break:           .id_asc
+				rerank:              .exact_rerank
+				max_vectors:         32
+				max_containers:      8
+				memory_budget_bytes: 262144
+				seed:                random.Seed{ lo: 9, hi: 10 }
+				rng_algo:            .pcg32_v1
+				checksum:            .crc32c
+			}
+			mut rb := quantize.new_rabitq_index(cfg)!
+			mut samples := []f64{len: 4 * 16, cap: 4 * 16}
+			for i in 0 .. 4 * 16 {
+				samples[i] = f64((i % 7) + 1) * 0.5
+			}
+			_ = rb.train(&bg, samples)!
+			for i in 0 .. 4 {
+				rb.add(vector.VectorId(i + 1), unsafe { samples[i * 16..(i + 1) * 16] })!
+			}
+			mut st := make_pq_mem_store()!
+			key := [u8(`s`), `r`, `b`, `q`]
+			_ = rb.save_to_store(&bg, mut st, key, .memory_only)!
+			mut rb2 := quantize.load_rabitq_from_store(&bg, mut st, key, cfg)!
+			q0 := unsafe { samples[0..16] }
+			mut r1 := rb.nearest(&bg, q0, 3, quantize.RabitqSearchOptions{ rerank_k: 4 })!
+			mut r2 := rb2.nearest(&bg, q0, 3, quantize.RabitqSearchOptions{ rerank_k: 4 })!
+			mut eq := r1.len() == r2.len() && r1.len() == 3
+			if eq {
+				for i in 0 .. 3 {
+					if r1.at(i)!.id != r2.at(i)!.id
+						|| math.f64_bits(r1.at(i)!.distance) != math.f64_bits(r2.at(i)!.distance) {
+						eq = false
+					}
+				}
+			}
+			bool_out = eq
+			r1.destroy()
+			r2.destroy()
+			rb2.destroy()
+			st.destroy()
+			unsafe { key.free() }
+
+			mut raw := rb.encode_bytes()!
+			bad_seed := quantize.RabitqConfig{
+				...cfg
+				seed: random.Seed{ lo: 99, hi: 100 }
+			}
+			if mut b1 := quantize.decode_rabitq_bytes(raw, bad_seed) {
+				b1.destroy()
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			raw[raw.len - 1] ^= u8(0xff)
+			if mut b2 := quantize.decode_rabitq_bytes(raw, cfg) {
+				b2.destroy()
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			unsafe {
+				raw.free()
+				samples.free()
+			}
+			rb.destroy()
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -591,6 +764,8 @@ fn test_search_quantize_contract() ! {
 		'pq-memory-budget-and-duplicate-id-atomic',
 		'pq-store-roundtrip-and-corrupt-rejected',
 		'pq-zero-value-and-canceled-ctx-rejected',
+		'quantize-rabitq-train-recall-and-exact-rerank',
+		'quantize-rabitq-srbq-store-roundtrip-and-corrupt-rejected',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'search-quantize'

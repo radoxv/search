@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "search-fuzzy"
-intent = "Verify exact top-k fuzzy term scanning with fixed explicit UnitKind across bytes, codepoints, and extended graphemes, dynamic threshold tightening preserving deterministic tie-breaking, long-pattern banded DP fallback, atomic duplicate/upsert/remove mutations, memory and term limits, UTF-8 and single-token validation, and unset/zero-value/closed/canceled fail-closed guarantees in search.fuzzy."
+intent = "Verify exact top-k fuzzy term scanning, Levenshtein automaton x compressed u32 trie (k<=2 with explicit max_states truncation), padded multiplicity q-gram inverted index (0 FN on short terms and repeated grams), prefix-bounded SymSpell deletion index, and metric-space BK-Tree (strictly rejecting non-metric Damerau OSA) across bytes, codepoints, and extended graphemes with deterministic tie-breaking, atomic mutations, memory/term limits, and fail-closed guarantees in search.fuzzy."
 
 [use]
 profile = "search-api@1"
@@ -133,6 +133,62 @@ then.category = "invalid_input"
 then.int_output = 110504
 then.int_secondary = 110503
 then.int_tertiary = 110510
+
+[cases.fuzzy-trie-automaton-exact-and-truncated-budget]
+at = ["unit"]
+writes = []
+when.operation = "fuzzy_trie_automaton"
+when.text_arg = "temperatur"
+when.int_limit = 3
+when.int_arg = 2
+then.ok = true
+then.error_code = ""
+then.int_output = 110507
+then.bool_output = true
+then.bool_secondary = true
+then.items = ["1", "2", "3"]
+
+[cases.fuzzy-qgram-short-terms-repeated-grams-zero-fn]
+at = ["unit"]
+writes = []
+when.operation = "fuzzy_qgram_zero_fn"
+when.text_arg = "aaaaa"
+when.text_extra = "a"
+when.int_limit = 3
+then.ok = true
+then.error_code = ""
+then.int_output = 110501
+then.int_secondary = 2
+then.bool_output = true
+then.bool_secondary = true
+then.items = ["4", "5"]
+
+[cases.fuzzy-symspell-deletes-exact-and-bounds]
+at = ["unit"]
+writes = []
+when.operation = "fuzzy_symspell_deletes"
+when.text_arg = "instrumentatxon"
+when.int_limit = 2
+when.int_arg = 6
+then.ok = true
+then.error_code = ""
+then.int_output = 110507
+then.int_secondary = 1
+then.bool_output = true
+then.items = ["1"]
+
+[cases.fuzzy-bktree-metric-exact-and-osa-rejected]
+at = ["unit"]
+writes = []
+when.operation = "fuzzy_bktree_metric_osa"
+when.text_arg = "book"
+when.int_limit = 3
+then.ok = false
+then.error_code = "110513"
+then.category = "unsupported"
+then.int_output = 110501
+then.bool_output = true
+then.items = ["1", "2", "4"]
 
 [approval]
 behavior_ref = "dr2b:ca0810d8cafc"

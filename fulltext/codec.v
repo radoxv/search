@@ -583,9 +583,11 @@ pub fn decode_bytes_with_profile(raw []u8, cfg IndexConfig, profile ctext.Unicod
 			doc_bitmap:     tbm
 			container_keys: []u16{}
 			postings:       []PostingEntry{cap: pcnt}
+			blocks:         []PostingBlock{cap: (pcnt + bmw_block_size - 1) / bmw_block_size}
 		}
 		unsafe {
 			st.data.terms[t_slot].postings.flags.set(.noslices)
+			st.data.terms[t_slot].blocks.flags.set(.noslices)
 		}
 		st.data.term_buckets.set(h, t_slot)!
 		st.data.live_term_count++
@@ -636,12 +638,14 @@ pub fn decode_bytes_with_profile(raw []u8, cfg IndexConfig, profile ctext.Unicod
 				}
 				return err
 			}
-			insert_posting_sorted(mut st.data.terms[t_slot].postings, PostingEntry{
-				doc_id:    did
-				tf:        tf
-				positions: positions
-			})
 			d_slot := st.data.doc_map.get(u64(did)) or { continue }
+			insert_posting_sorted(mut st.data.terms[t_slot].postings, mut st.data.terms[t_slot].blocks,
+				PostingEntry{
+					doc_id:    did
+					tf:        tf
+					doc_len:   st.data.docs[d_slot].doc_len
+					positions: positions
+				})
 			doc_tf_sums[d_slot] += u64(tf)
 			doc_pos_counts[d_slot] += u64(positions.len)
 			unsafe {

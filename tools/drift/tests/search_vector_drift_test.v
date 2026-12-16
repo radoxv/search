@@ -536,6 +536,181 @@ fn run_vector_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			hnsw.destroy()
 			unsafe { q.free() }
 		}
+		'flat_batched_bit_exact' {
+			n_vecs := int(ctx.when_int(case_id, 'int_input')!)
+			n_q := int(ctx.when_int(case_id, 'int_arg')!)
+			k := int(ctx.when_int(case_id, 'int_limit')!)
+			dim := 4
+			cos_cfg := vector.FlatConfig{
+				dim:                 dim
+				metric:              .cosine
+				fp_mode:             .approx
+				normalize:           .l2_normalize
+				zero_norm:           .reject
+				tie_break:           .id_asc
+				max_vectors:         n_vecs + 8
+				max_containers:      8
+				memory_budget_bytes: 262144
+				checksum:            .crc32c
+			}
+			mut ef := vector.new_flat_index(cos_cfg)!
+			q_nan := [1.0, 0.0, 0.0, 0.0, math.nan(), 0.0, 0.0, 0.0]
+			q_zero := [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+			if mut r := ef.nearest_batch(&bg, q_nan, 2, k) {
+				r.destroy()
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			if mut r := ef.nearest_batch(&bg, q_zero, 2, k) {
+				r.destroy()
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			unsafe {
+				q_nan.free()
+				q_zero.free()
+			}
+			mut rng := random.seeded(random.Seed{ lo: 64, hi: 65 }, .pcg32_v1)!
+			mut v := []f64{len: dim, cap: dim}
+			for i := 1; i <= n_vecs; i++ {
+				for j in 0 .. dim {
+					v[j] = rng.uniform_f64(-2.0, 2.0)! + 0.1
+				}
+				ef.add(vector.VectorId(i), v)!
+			}
+			unsafe { v.free() }
+			mut qs := []f64{len: n_q * dim, cap: n_q * dim}
+			for i in 0 .. n_q * dim {
+				qs[i] = rng.uniform_f64(-2.0, 2.0)! + 0.1
+			}
+			mut allow := bitset.new_bitmap(bitset.BitmapConfig{ max_containers: 8 })!
+			for id := 2; id <= n_vecs; id += 2 {
+				_ = allow.add(u32(id))!
+			}
+			mut br := ef.nearest_batch(&bg, qs, n_q, k)!
+			mut bfr := ef.nearest_batch_filtered(&bg, qs, n_q, k, &allow)!
+			int_sec = i64(br.query_count())
+			mut eq_all := br.query_count() == n_q
+			mut eq_filt := bfr.query_count() == n_q
+			for qi in 0 .. n_q {
+				qsl := unsafe { qs[qi * dim..(qi + 1) * dim] }
+				mut sr := ef.nearest(&bg, qsl, k)!
+				mut sfr := ef.nearest_filtered(&bg, qsl, k, &allow)!
+				bv := br.neighbors_view_at(qi)!
+				sv := sr.neighbors_view()
+				if bv.len != sv.len {
+					eq_all = false
+				} else {
+					for r in 0 .. sv.len {
+						if bv[r].id != sv[r].id
+							|| math.f64_bits(bv[r].distance) != math.f64_bits(sv[r].distance) {
+							eq_all = false
+						}
+					}
+				}
+				bfv := bfr.neighbors_view_at(qi)!
+				sfv := sfr.neighbors_view()
+				if bfv.len != sfv.len {
+					eq_filt = false
+				} else {
+					for r in 0 .. sfv.len {
+						if bfv[r].id != sfv[r].id
+							|| math.f64_bits(bfv[r].distance) != math.f64_bits(sfv[r].distance) {
+							eq_filt = false
+						}
+					}
+				}
+				sr.destroy()
+				sfr.destroy()
+			}
+			bool_out = eq_all
+			bool_sec = eq_filt
+			br.destroy()
+			bfr.destroy()
+			allow.destroy()
+			ef.destroy()
+			unsafe { qs.free() }
+		}
+		'hnsw_adaptive_selector' {
+			n_vecs := int(ctx.when_int(case_id, 'int_input')!)
+			k := int(ctx.when_int(case_id, 'int_limit')!)
+			dim := 4
+			mut flat := vector.new_flat_index(drift_flat_cfg(dim, .id_asc, 524288))!
+			mut hnsw := vector.new_hnsw_index(drift_hnsw_cfg(dim, 8, 32, n_vecs + 8, n_vecs + 16,
+				1048576, random.Seed{ lo: 65, hi: 66 }))!
+			mut rng := random.seeded(random.Seed{ lo: 67, hi: 68 }, .pcg32_v1)!
+			mut v := []f64{len: dim, cap: dim}
+			for id := 1; id <= n_vecs; id++ {
+				for j in 0 .. dim {
+					v[j] = rng.uniform_f64(-1.0, 1.0)!
+				}
+				flat.add(vector.VectorId(id), v)!
+				hnsw.add(vector.VectorId(id), v)!
+			}
+			unsafe { v.free() }
+			for id := 1; id <= 5; id++ {
+				_ = flat.remove(vector.VectorId(id))!
+				_ = hnsw.remove(vector.VectorId(id))!
+			}
+			mut sparse := bitset.new_bitmap(bitset.BitmapConfig{ max_containers: 8 })!
+			for id := 1; id <= 20; id++ {
+				_ = sparse.add(u32(id))!
+			}
+			mut dense := bitset.new_bitmap(bitset.BitmapConfig{ max_containers: 8 })!
+			for id := 6; id <= n_vecs; id++ {
+				_ = dense.add(u32(id))!
+			}
+			q := [0.2, -0.3, 0.4, -0.1]
+			mut ex_sp := flat.nearest_filtered(&bg, q, k, &sparse)!
+			mut ad_sp := hnsw.nearest_filtered(&bg, q, k, &sparse, vector.HnswSearchOptions{
+				ef_search:              16
+				filter_plan:            .adaptive
+				exact_filter_threshold: 25
+			})!
+			mut exact_match := ad_sp.plan_used() == .exact_flat && ad_sp.len() == ex_sp.len()
+				&& ad_sp.len() == k
+			if exact_match {
+				for i in 0 .. k {
+					if ad_sp.at(i)!.id != ex_sp.at(i)!.id
+						|| math.f64_bits(ad_sp.at(i)!.distance) != math.f64_bits(ex_sp.at(i)!.distance) {
+						exact_match = false
+					}
+				}
+			}
+			int_sec = i64(ad_sp.len())
+			bool_out = exact_match
+			ex_sp.destroy()
+			ad_sp.destroy()
+
+			mut ad_dn := hnsw.nearest_filtered(&bg, q, k, &dense, vector.HnswSearchOptions{
+				ef_search:              32
+				filter_plan:            .adaptive
+				exact_filter_threshold: 25
+			})!
+			bool_sec = ad_dn.plan_used() == .hnsw_graph && ad_dn.len() == k
+			ad_dn.destroy()
+
+			if mut bad := hnsw.nearest_filtered(&bg, q, k, &sparse, vector.HnswSearchOptions{
+				ef_search:              16
+				filter_plan:            .adaptive
+				exact_filter_threshold: -1
+			})
+			{
+				bad.destroy()
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			sparse.destroy()
+			dense.destroy()
+			hnsw.destroy()
+			flat.destroy()
+			unsafe { q.free() }
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -588,6 +763,8 @@ fn test_search_vector_contract() ! {
 		'vector-memory-budget-enforced-atomic',
 		'vector-hnsw-store-roundtrip-and-corrupt-rejected',
 		'vector-zero-value-unset-ef-and-canceled-ctx-rejected',
+		'vector-flat-batched-nearest-bit-exact-and-prevalidate',
+		'vector-hnsw-adaptive-filtered-selector-and-exact-parity',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'search-vector'

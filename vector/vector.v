@@ -388,13 +388,40 @@ pub fn compare_neighbors(a Neighbor, b Neighbor, tie_break TieBreakPolicy) !int 
 	}
 }
 
+// FilterPlanMode controls how HnswIndex.nearest_filtered chooses between exact filtered
+// scanning and approximate HNSW graph traversal. Default .adaptive preserves zero drift.
+pub enum FilterPlanMode {
+	adaptive
+	force_exact
+	force_hnsw
+}
+
+// SearchPlanKind transparently reports the actual execution path taken by a vector search.
+// Exact recall holds only for .exact_flat; all other plans are approximate or shortlist-reranked.
+pub enum SearchPlanKind {
+	exact_flat
+	hnsw_graph
+	hnsw_with_fallback
+	quantized_approx
+	quantized_reranked
+}
+
 // SearchResult owns the sorted top-k neighbors returned by nearest / nearest_filtered.
 // Call destroy() idempotently under -gc none.
 pub struct SearchResult {
 mut:
 	neighbors   []Neighbor
 	visited     int
+	plan        SearchPlanKind
 	initialized bool
+}
+
+// new_search_result_with_plan validates neighbors, visited count, and explicit SearchPlanKind
+// and constructs an owned SearchResult by deep-copying neighbors.
+pub fn new_search_result_with_plan(neighbors []Neighbor, visited int, plan SearchPlanKind) !SearchResult {
+	mut sr := new_search_result(neighbors, visited)!
+	sr.plan = plan
+	return sr
 }
 
 // new_search_result validates neighbors and visited count and constructs an owned SearchResult
@@ -418,6 +445,7 @@ pub fn new_search_result(neighbors []Neighbor, visited int) !SearchResult {
 	return SearchResult{
 		neighbors:   owned
 		visited:     visited
+		plan:        .exact_flat
 		initialized: true
 	}
 }
@@ -441,6 +469,14 @@ pub fn (r &SearchResult) visited_nodes() int {
 		return 0
 	}
 	return r.visited
+}
+
+// plan_used reports which execution path produced this result (.exact_flat vs .hnsw_graph / .hnsw_with_fallback).
+pub fn (r &SearchResult) plan_used() SearchPlanKind {
+	if !r.initialized {
+		return .exact_flat
+	}
+	return r.plan
 }
 
 // at returns the neighbor at index, failing with err_not_found if out of range.
@@ -472,19 +508,128 @@ pub fn (mut r SearchResult) destroy() {
 	}
 	r.neighbors = []Neighbor{}
 	r.visited = 0
+	r.plan = .exact_flat
 	r.initialized = false
 }
 
-// HnswSearchOptions configures query-time beam width for HnswIndex search.
-pub struct HnswSearchOptions {
-pub:
-	ef_search int
+// BatchSearchResult owns flat sorted top-k neighbors for a batch of Q queries returned by
+// FlatIndex.nearest_batch / nearest_batch_filtered. Call destroy() idempotently under -gc none.
+pub struct BatchSearchResult {
+mut:
+	neighbors   []Neighbor
+	offsets     []int
+	counts      []int
+	q_count     int
+	visited     int
+	initialized bool
 }
 
-// validate checks that ef_search is strictly positive.
+// is_valid reports whether r was initialized and not destroyed.
+pub fn (r &BatchSearchResult) is_valid() bool {
+	return r.initialized
+}
+
+// query_count returns the number of queries in this batch result (0 if uninitialized).
+pub fn (r &BatchSearchResult) query_count() int {
+	if !r.initialized {
+		return 0
+	}
+	return r.q_count
+}
+
+// visited_nodes returns the total number of (query, vector) distance evaluations performed.
+pub fn (r &BatchSearchResult) visited_nodes() int {
+	if !r.initialized {
+		return 0
+	}
+	return r.visited
+}
+
+// len_at returns the number of neighbors retained for query_idx.
+pub fn (r &BatchSearchResult) len_at(query_idx int) !int {
+	if !r.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'batch search result is uninitialized')
+	}
+	if query_idx < 0 || query_idx >= r.q_count {
+		return errors.new_literal(err_not_found, .not_found, 'batch query index out of bounds')
+	}
+	return r.counts[query_idx]
+}
+
+// at returns the rank-th neighbor for query_idx.
+pub fn (r &BatchSearchResult) at(query_idx int, rank int) !Neighbor {
+	if !r.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'batch search result is uninitialized')
+	}
+	if query_idx < 0 || query_idx >= r.q_count {
+		return errors.new_literal(err_not_found, .not_found, 'batch query index out of bounds')
+	}
+	cnt := r.counts[query_idx]
+	if rank < 0 || rank >= cnt {
+		return errors.new_literal(err_not_found, .not_found, 'batch neighbor rank out of bounds')
+	}
+	return r.neighbors[r.offsets[query_idx] + rank]
+}
+
+// neighbors_view_at returns a borrowed zero-copy slice of sorted neighbors for query_idx
+// valid until r.destroy().
+pub fn (r &BatchSearchResult) neighbors_view_at(query_idx int) ![]Neighbor {
+	if !r.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'batch search result is uninitialized')
+	}
+	if query_idx < 0 || query_idx >= r.q_count {
+		return errors.new_literal(err_not_found, .not_found, 'batch query index out of bounds')
+	}
+	off := r.offsets[query_idx]
+	cnt := r.counts[query_idx]
+	if cnt == 0 {
+		return []Neighbor{}
+	}
+	return r.neighbors[off..off + cnt]
+}
+
+// destroy frees owned batch neighbor storage. Strictly idempotent under -gc none.
+pub fn (mut r BatchSearchResult) destroy() {
+	if !r.initialized {
+		return
+	}
+	unsafe {
+		if r.neighbors.cap > 0 {
+			r.neighbors.free()
+		}
+		if r.offsets.cap > 0 {
+			r.offsets.free()
+		}
+		if r.counts.cap > 0 {
+			r.counts.free()
+		}
+	}
+	r.neighbors = []Neighbor{}
+	r.offsets = []int{}
+	r.counts = []int{}
+	r.q_count = 0
+	r.visited = 0
+	r.initialized = false
+}
+
+// HnswSearchOptions configures query-time beam width and filtered-search planner policy.
+pub struct HnswSearchOptions {
+pub:
+	ef_search              int
+	filter_plan            FilterPlanMode
+	exact_filter_threshold int
+}
+
+// validate checks that ef_search is strictly positive and planner options are valid.
 pub fn (o HnswSearchOptions) validate() ! {
 	if o.ef_search < 1 {
 		return errors.new_literal(err_invalid_options, .invalid_input, 'ef_search must be >= 1')
+	}
+	if o.exact_filter_threshold < 0 {
+		return errors.new_literal(err_invalid_options, .invalid_input, 'exact_filter_threshold must be >= 0')
+	}
+	if o.filter_plan != .adaptive && o.filter_plan != .force_exact && o.filter_plan != .force_hnsw {
+		return errors.new_literal(err_invalid_options, .invalid_input, 'invalid filter_plan mode')
 	}
 }
 

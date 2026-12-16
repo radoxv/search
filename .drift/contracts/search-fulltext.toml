@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "search-fulltext"
-intent = "Verify inverted full-text BM25 ranking and tie-breaking, boolean AND/OR/NOT Roaring posting semantics, positional phrase queries with stopword gap handling and unsupported rejection on term_freq_only, tag bitmap filtering and interop, duplicate-add atomicity and upsert/remove stats, Snapshot isolation, SFTS storage.Store persistence with analyzer fingerprint guard, corruption detection, memory/query bounds, and zero-value/unset/canceled-context fail-closed in search.fulltext."
+intent = "Verify inverted full-text BM25 ranking and tie-breaking, opt-in Block-Max WAND CountMode bit-exact top-k skipping and negative-IDF Robertson fallback, boolean AND/OR/NOT Roaring posting semantics, positional phrase queries with stopword gap handling and unsupported rejection on term_freq_only, tag bitmap filtering and interop, duplicate-add atomicity and upsert/remove stats, Snapshot isolation, SFTS storage.Store persistence with analyzer fingerprint guard, corruption detection, memory/query bounds, and zero-value/unset/canceled-context fail-closed in search.fulltext."
 
 [use]
 profile = "search-api@1"
@@ -180,6 +180,31 @@ then.int_output = 2
 then.int_secondary = 1
 then.bool_output = true
 then.items = ["3", "1"]
+
+[cases.fulltext-bmw-bit-exact-topk-and-upper-bound]
+at = ["unit"]
+writes = []
+when.operation = "bmw_bit_exact_topk"
+when.text_arg = "alpha beta gamma"
+when.int_limit = 5
+then.ok = true
+then.error_code = ""
+then.int_output = 5
+then.bool_output = true
+then.bool_secondary = true
+then.items = ["150", "290"]
+
+[cases.fulltext-bmw-robertson-negative-idf-safe-fallback]
+at = ["unit"]
+writes = []
+when.operation = "bmw_robertson_fallback"
+when.text_arg = "common r0"
+when.int_limit = 5
+then.ok = true
+then.error_code = ""
+then.int_output = 5
+then.bool_output = true
+then.bool_secondary = true
 
 [approval]
 behavior_ref = "dr2b:76b6cb410d73"

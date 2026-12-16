@@ -10,11 +10,22 @@ import search.analyzer
 import sync
 import sync.stdatomic
 
+const bmw_block_size = 64
+
 struct PostingEntry {
 mut:
 	doc_id    DocId
 	tf        int
+	doc_len   int
 	positions []int
+}
+
+struct PostingBlock {
+mut:
+	max_doc_id DocId
+	max_tf     int
+	min_dl_num int
+	min_dl_den int
 }
 
 struct TermEntry {
@@ -26,6 +37,7 @@ mut:
 	doc_bitmap     bitset.Bitmap
 	container_keys []u16
 	postings       []PostingEntry
+	blocks         []PostingBlock
 }
 
 struct TagEntry {
@@ -486,6 +498,9 @@ fn free_fulltext_data(mut d FullTextData) {
 				if t.postings.cap > 0 {
 					t.postings.free()
 				}
+				if t.blocks.cap > 0 {
+					t.blocks.free()
+				}
 				if t.text.cap > 0 {
 					t.text.free()
 				}
@@ -716,16 +731,22 @@ fn clone_fulltext_data(src &FullTextData, az_cfg &analyzer.AnalyzerConfig) !Full
 				doc_bitmap:     tbm
 				container_keys: clone_u16s(src.terms[ti].container_keys)
 				postings:       []PostingEntry{cap: src.terms[ti].postings.len}
+				blocks:         []PostingBlock{cap: src.terms[ti].blocks.len}
 			}
 			unsafe {
 				out.terms[t_slot].postings.flags.set(.noslices)
+				out.terms[t_slot].blocks.flags.set(.noslices)
 			}
 			for pi in 0 .. src.terms[ti].postings.len {
 				out.terms[t_slot].postings << PostingEntry{
 					doc_id:    src.terms[ti].postings[pi].doc_id
 					tf:        src.terms[ti].postings[pi].tf
+					doc_len:   src.terms[ti].postings[pi].doc_len
 					positions: clone_ints(src.terms[ti].postings[pi].positions)
 				}
+			}
+			for bi in 0 .. src.terms[ti].blocks.len {
+				out.terms[t_slot].blocks << src.terms[ti].blocks[bi]
 			}
 			out.term_buckets.set(src.terms[ti].hash, t_slot)!
 		}
@@ -804,13 +825,78 @@ fn unlink_tag_bucket(mut d FullTextData, tg_slot int) {
 	}
 }
 
-fn insert_posting_sorted(mut postings []PostingEntry, pe PostingEntry) {
+fn rebuild_posting_blocks_from(postings []PostingEntry, mut blocks []PostingBlock, start_block int) {
+	unsafe {
+		blocks.flags.set(.noslices)
+	}
+	n := postings.len
+	if n == 0 {
+		blocks.clear()
+		return
+	}
+	num_blocks := (n + bmw_block_size - 1) / bmw_block_size
+	sb := if start_block < 0 {
+		0
+	} else if start_block > num_blocks {
+		num_blocks
+	} else {
+		start_block
+	}
+	if blocks.len > sb {
+		blocks.trim(sb)
+	}
+	for b := sb; b < num_blocks; b++ {
+		lo := b * bmw_block_size
+		hi := if lo + bmw_block_size < n { lo + bmw_block_size } else { n }
+		mut max_tf := postings[lo].tf
+		mut min_dl_num := postings[lo].doc_len
+		mut min_dl_den := postings[lo].tf
+		for i := lo + 1; i < hi; i++ {
+			pi_tf := postings[i].tf
+			pi_dl := postings[i].doc_len
+			if pi_tf > max_tf {
+				max_tf = pi_tf
+			}
+			if u64(pi_dl) * u64(min_dl_den) < u64(min_dl_num) * u64(pi_tf) {
+				min_dl_num = pi_dl
+				min_dl_den = pi_tf
+			}
+		}
+		blocks << PostingBlock{
+			max_doc_id: postings[hi - 1].doc_id
+			max_tf:     max_tf
+			min_dl_num: min_dl_num
+			min_dl_den: min_dl_den
+		}
+	}
+}
+
+fn insert_posting_sorted(mut postings []PostingEntry, mut blocks []PostingBlock, pe PostingEntry) {
 	unsafe {
 		postings.flags.set(.noslices)
+		blocks.flags.set(.noslices)
 	}
 	n := postings.len
 	if n == 0 || postings[n - 1].doc_id < pe.doc_id {
 		postings << pe
+		if (n % bmw_block_size) == 0 {
+			blocks << PostingBlock{
+				max_doc_id: pe.doc_id
+				max_tf:     pe.tf
+				min_dl_num: pe.doc_len
+				min_dl_den: pe.tf
+			}
+		} else {
+			bi := blocks.len - 1
+			blocks[bi].max_doc_id = pe.doc_id
+			if pe.tf > blocks[bi].max_tf {
+				blocks[bi].max_tf = pe.tf
+			}
+			if u64(pe.doc_len) * u64(blocks[bi].min_dl_den) < u64(blocks[bi].min_dl_num) * u64(pe.tf) {
+				blocks[bi].min_dl_num = pe.doc_len
+				blocks[bi].min_dl_den = pe.tf
+			}
+		}
 		return
 	}
 	mut lo := 0
@@ -828,9 +914,10 @@ fn insert_posting_sorted(mut postings []PostingEntry, pe PostingEntry) {
 		postings[i] = postings[i - 1]
 	}
 	postings[lo] = pe
+	rebuild_posting_blocks_from(postings, mut blocks, lo / bmw_block_size)
 }
 
-fn remove_posting_sorted(mut postings []PostingEntry, doc_id DocId) {
+fn remove_posting_sorted(mut postings []PostingEntry, mut blocks []PostingBlock, doc_id DocId) {
 	mut lo := 0
 	mut hi := postings.len - 1
 	for lo <= hi {
@@ -846,6 +933,7 @@ fn remove_posting_sorted(mut postings []PostingEntry, doc_id DocId) {
 				postings[k] = postings[k + 1]
 			}
 			postings.pop()
+			rebuild_posting_blocks_from(postings, mut blocks, mid / bmw_block_size)
 			return
 		}
 		if did < doc_id {
@@ -866,7 +954,8 @@ fn remove_doc_locked(mut d FullTextData, doc_id DocId) {
 		}
 		bitmap_remove_tracked(mut d.terms[t_slot].doc_bitmap, mut d.terms[t_slot].container_keys,
 			u32(doc_id))
-		remove_posting_sorted(mut d.terms[t_slot].postings, doc_id)
+		remove_posting_sorted(mut d.terms[t_slot].postings, mut d.terms[t_slot].blocks,
+			doc_id)
 		if d.terms[t_slot].doc_bitmap.cardinality() == 0 {
 			removed_bytes += u64(d.terms[t_slot].text.len)
 			unlink_term_bucket(mut d, t_slot)
@@ -874,6 +963,9 @@ fn remove_doc_locked(mut d FullTextData, doc_id DocId) {
 			unsafe {
 				if d.terms[t_slot].postings.cap > 0 {
 					d.terms[t_slot].postings.free()
+				}
+				if d.terms[t_slot].blocks.cap > 0 {
+					d.terms[t_slot].blocks.free()
 				}
 				if d.terms[t_slot].text.cap > 0 {
 					d.terms[t_slot].text.free()
@@ -1213,6 +1305,7 @@ fn commit_prepared_locked(mut st FullTextState, mut p PreparedDoc) ! {
 				doc_bitmap:     bm
 				container_keys: []u16{}
 				postings:       []PostingEntry{cap: 4}
+				blocks:         []PostingBlock{}
 			}
 			pt.text = []u8{}
 			if d.free_terms.len > 0 {
@@ -1238,11 +1331,13 @@ fn commit_prepared_locked(mut st FullTextState, mut p PreparedDoc) ! {
 		}
 		bitmap_add_tracked(mut d.terms[t_slot].doc_bitmap, mut d.terms[t_slot].container_keys,
 			u32(p.doc_id))!
-		insert_posting_sorted(mut d.terms[t_slot].postings, PostingEntry{
-			doc_id:    p.doc_id
-			tf:        pt.tf
-			positions: pt.positions
-		})
+		insert_posting_sorted(mut d.terms[t_slot].postings, mut d.terms[t_slot].blocks,
+			PostingEntry{
+				doc_id:    p.doc_id
+				tf:        pt.tf
+				doc_len:   p.doc_len
+				positions: pt.positions
+			})
 		pt.positions = []int{}
 		term_ids << t_slot
 	}

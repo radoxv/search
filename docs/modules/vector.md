@@ -85,18 +85,34 @@ pub:
 }
 pub fn compare_neighbors(a Neighbor, b Neighbor, tie_break TieBreakPolicy) !int
 
+pub enum FilterPlanMode { adaptive, force_exact, force_hnsw }
+pub enum SearchPlanKind { exact_flat, hnsw_graph, hnsw_with_fallback, quantized_approx, quantized_reranked }
+
 pub struct SearchResult { ... }
 pub fn new_search_result(neighbors []Neighbor, visited int) !SearchResult
+pub fn new_search_result_with_plan(neighbors []Neighbor, visited int, plan SearchPlanKind) !SearchResult
 pub fn (r &SearchResult) is_valid() bool
 pub fn (r &SearchResult) len() int
 pub fn (r &SearchResult) visited_nodes() int
+pub fn (r &SearchResult) plan_used() SearchPlanKind
 pub fn (r &SearchResult) at(index int) !Neighbor
 pub fn (r &SearchResult) neighbors_view() []Neighbor
 pub fn (mut r SearchResult) destroy()
 
+pub struct BatchSearchResult { ... }
+pub fn (r &BatchSearchResult) is_valid() bool
+pub fn (r &BatchSearchResult) query_count() int
+pub fn (r &BatchSearchResult) visited_nodes() int
+pub fn (r &BatchSearchResult) len_at(query_idx int) !int
+pub fn (r &BatchSearchResult) at(query_idx int, rank int) !Neighbor
+pub fn (r &BatchSearchResult) neighbors_view_at(query_idx int) ![]Neighbor
+pub fn (mut r BatchSearchResult) destroy()
+
 pub struct HnswSearchOptions {
 pub:
-	ef_search int
+	ef_search              int
+	filter_plan            FilterPlanMode
+	exact_filter_threshold int
 }
 pub fn (o HnswSearchOptions) validate() !
 
@@ -134,6 +150,8 @@ pub fn (idx &FlatIndex) dim() int
 pub fn (idx &FlatIndex) stats() FlatStats
 pub fn (idx &FlatIndex) nearest(ctx &bctx.Context, query []f64, k int) !SearchResult
 pub fn (idx &FlatIndex) nearest_filtered(ctx &bctx.Context, query []f64, k int, allow_ids &bitset.Bitmap) !SearchResult
+pub fn (idx &FlatIndex) nearest_batch(ctx &bctx.Context, queries []f64, query_count int, k int) !BatchSearchResult
+pub fn (idx &FlatIndex) nearest_batch_filtered(ctx &bctx.Context, queries []f64, query_count int, k int, allow_ids &bitset.Bitmap) !BatchSearchResult
 pub fn (idx &FlatIndex) nearest_into(ctx &bctx.Context, query []f64, mut dst []Neighbor) !int
 pub fn (idx &FlatIndex) encode_bytes() ![]u8
 pub fn decode_flat_bytes(raw []u8, cfg FlatConfig) !FlatIndex

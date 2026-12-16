@@ -35,7 +35,7 @@ docs/
   api-design.md                 # Design Standard 0.2 rules and API review checklist
   ownership-lifetime.md         # GC default & -gc none ownership, concurrency, budgets, error atomicity
   laws.md                       # Mathematical laws and independent oracles per module
-  contract.md                   # DRIFT 0.3 assurance boundary and 69-case scenario registry
+  contract.md                   # DRIFT 0.3 assurance boundary and 79-case scenario registry
   testing.md                    # Verification gates (unit, laws, recall@k, LSan, TSan, vlint, DRIFT)
   governance.md                 # Owner-controlled DRIFT governance activation
   evidence.md                   # Evidence capture and reproducibility
@@ -44,7 +44,7 @@ docs/
 .drift/
   config.toml                   # Area configuration (owner approval required)
   profiles/search-api@1.toml    # Typed domain profile
-  contracts/search-*.toml       # 6 behavioural contracts (69 cases total)
+  contracts/search-*.toml       # 6 behavioural contracts (79 cases total)
 vlint.toml                      # Fail-closed schema v2 policy (gc_none = true, v_version = "0.5.3")
 examples/basic/                 # Compilable runnable tour across all 5 modules
 tools/                          # Dev-only scripts, tools/v-commit, and tools/drift/ (bridge, tests, runners)
