@@ -2,8 +2,7 @@
 
 User-visible changes, newest release first.
 
-## [Unreleased]
-
+## 0.3.1
 - **`search.vector`:**
   - Fix `vector.normalize_into` precision for subnormal inputs (`norm < 1e-290`,
     such as `[5e-324, 5e-324]`) via overlap-safe, error-atomic power-of-two
