@@ -2,6 +2,10 @@
 
 User-visible changes, newest release first.
 
+## [Unreleased]
+
+- Bump `tools/drift/cli-version` to `0.16.2` and enable `vlint 0.3.5` (74 rules: `build-prod-lto-perf`, `mem-unsafe-mut-alias-hazard`).
+
 ## 0.3.1
 - **`search.vector`:**
   - Fix `vector.normalize_into` precision for subnormal inputs (`norm < 1e-290`,
