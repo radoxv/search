@@ -233,6 +233,13 @@ pub fn (mut idx Index) destroy()
 
 ## 4. Query Semantics & Scoring Rules
 
+- `search_text_filtered` (including the profile-checked variant) uses the
+  `allow_ids` bitmap to restrict candidates **before** top-k selection.
+  BM25 inverse document frequency (IDF) and average document length (`avgdl`)
+  are still computed across all live documents in the index, or across all
+  live documents captured in the snapshot for a snapshot query. They are not
+  recomputed over the allowed subset.
+
 - `term_query(raw)` analyzes `raw` via the index's `Analyzer`. If analysis
   produces 0 tokens (e.g. stopword-only), the term node matches an empty set.
   If analysis produces multiple tokens, `term_query` intersects all produced
