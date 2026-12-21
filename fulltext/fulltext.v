@@ -743,7 +743,8 @@ fn check_allow_ids(allow_ids &bitset.Bitmap) ! {
 }
 
 // search_text_filtered analyzes raw_query once, combines terms according to mode,
-// restricts matching documents to allow_ids BEFORE top-k selection, and returns BM25 hits.
+// filters candidates through allow_ids before top-k selection, and returns BM25
+// hits. IDF and avgdl use all live documents in the snapshot, not the bitmap.
 pub fn (s &Snapshot) search_text_filtered(ctx &bctx.Context, raw_query string, mode MultiTermMode, allow_ids &bitset.Bitmap, opts SearchOptions) !SearchResult {
 	if !s.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'snapshot is uninitialized')
@@ -1232,7 +1233,8 @@ pub fn (idx &Index) search_text_with_profile(ctx &bctx.Context, raw_query string
 }
 
 // search_text_filtered analyzes raw_query once, combines terms according to mode,
-// restricts matching documents to allow_ids BEFORE top-k selection, and returns BM25 hits.
+// filters candidates through allow_ids before top-k selection, and returns BM25
+// hits. IDF and avgdl use the entire live index, not the bitmap.
 pub fn (idx &Index) search_text_filtered(ctx &bctx.Context, raw_query string, mode MultiTermMode, allow_ids &bitset.Bitmap, opts SearchOptions) !SearchResult {
 	if !idx.initialized || idx.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'index is uninitialized')
