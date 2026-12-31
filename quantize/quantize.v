@@ -12,6 +12,7 @@ import codec
 import collections.bitset
 import collections.hash
 import kernels
+import kernels.numeric
 import kernels.random
 import math
 import search.vector
@@ -482,12 +483,86 @@ struct ScaledDist {
 	ssq   f64
 }
 
+struct PqInput {
+	values    []f64
+	normalize bool
+	divisor   f64
+	scale_up  f64
+}
+
+fn plan_pq_input(src []f64, cfg PqConfig) !PqInput {
+	validate_pq_vec(src, cfg.dim)!
+	if cfg.normalize != .l2_normalize {
+		return PqInput{ values: src }
+	}
+	norm := numeric.norm_l2(src, .reject) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite vector coordinate')
+	}
+	if norm == 0.0 && cfg.zero_norm == .reject {
+		return errors.new_literal(err_zero_norm, .invalid_input, 'zero-norm vector rejected')
+	}
+	if norm > 0.0 && norm < 1e-290 {
+		// Match vector.normalize_into's exact power-of-two rescaling.
+		pow2_512 := math.f64_from_bits(u64(1023 + 512) << 52)
+		mut scale := 0.0
+		mut ssq := 1.0
+		for x in src {
+			v := math.abs((x * pow2_512) * pow2_512)
+			if v != 0.0 {
+				if scale < v {
+					r := scale / v
+					ssq = 1.0 + ssq * r * r
+					scale = v
+				} else {
+					r := v / scale
+					ssq += r * r
+				}
+			}
+		}
+		divisor := scale * math.sqrt(ssq)
+		if !math.is_finite(divisor) || divisor == 0.0 {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite vector coordinate')
+		}
+		return PqInput{
+			values:    src
+			normalize: true
+			divisor:   divisor
+			scale_up:  pow2_512
+		}
+	}
+	return PqInput{
+		values:    src
+		normalize: true
+		divisor:   norm
+	}
+}
+
+fn (input PqInput) coord(i int) f64 {
+	if !input.normalize {
+		return input.values[i]
+	}
+	if input.divisor == 0.0 {
+		return 0.0
+	}
+	x := input.values[i]
+	return if input.scale_up != 0.0 {
+		((x * input.scale_up) * input.scale_up) / input.divisor
+	} else {
+		x / input.divisor
+	}
+}
+
 fn sub_l2_scaled_dist(a []f64, a_off int, b []f64, b_off int, sub_dim int) ScaledDist {
+	return pq_input_dist(PqInput{ values: a }, a_off, b, b_off, sub_dim)
+}
+
+fn pq_input_dist(a PqInput, a_off int, b []f64, b_off int, sub_dim int) ScaledDist {
 	mut scale := 0.0
 	mut ssq := 1.0
 	for j in 0 .. sub_dim {
 		// Halving before subtracting prevents +Inf when a and b are near +-max_f64.
-		h := 0.5 * a[a_off + j] - 0.5 * b[b_off + j]
+		h := 0.5 * a.coord(a_off + j) - 0.5 * b[b_off + j]
 		abs_h := math.abs(h)
 		if abs_h != 0.0 {
 			if scale < abs_h {
@@ -831,23 +906,27 @@ pub fn (mut q QuantizedIndex) train(ctx &bctx.Context, samples []f64) !TrainRepo
 }
 
 fn (st &QuantizedState) encode_prepared_into(work []f64, mut dst []u8) {
-	subspaces := st.cfg.subspaces
-	k_sub := st.cfg.centroids_per_subspace
-	sub_dim := st.cfg.dim / subspaces
-	for s in 0 .. subspaces {
-		sub_off := s * sub_dim
-		cb_s_off := s * k_sub * sub_dim
-		mut best_c := 0
-		mut best_d := sub_l2_scaled_dist(work, sub_off, st.codebook, cb_s_off, sub_dim)
-		for c in 1 .. k_sub {
-			d := sub_l2_scaled_dist(work, sub_off, st.codebook, cb_s_off + c * sub_dim, sub_dim)
-			if scaled_dist_less(d, best_d) {
-				best_d = d
-				best_c = c
-			}
-		}
-		dst[s] = u8(best_c)
+	sub_dim := st.cfg.dim / st.cfg.subspaces
+	input := PqInput{ values: work }
+	for s in 0 .. st.cfg.subspaces {
+		dst[s] = st.best_pq_code(input, s, sub_dim)
 	}
+}
+
+fn (st &QuantizedState) best_pq_code(input PqInput, s int, sub_dim int) u8 {
+	k_sub := st.cfg.centroids_per_subspace
+	sub_off := s * sub_dim
+	cb_s_off := s * k_sub * sub_dim
+	mut best_c := 0
+	mut best_d := pq_input_dist(input, sub_off, st.codebook, cb_s_off, sub_dim)
+	for c in 1 .. k_sub {
+		d := pq_input_dist(input, sub_off, st.codebook, cb_s_off + c * sub_dim, sub_dim)
+		if scaled_dist_less(d, best_d) {
+			best_d = d
+			best_c = c
+		}
+	}
+	return u8(best_c)
 }
 
 // encode_into quantizes vec into dst (len == subspaces) without mutating dst on error.
@@ -865,18 +944,23 @@ pub fn (q &QuantizedIndex) encode_into(vec []f64, mut dst []u8) ! {
 	if vec.len != st.cfg.dim || dst.len != st.cfg.subspaces {
 		return errors.new_literal(err_dim_mismatch, .invalid_input, 'encode_into dimension mismatch')
 	}
-	mut work := []f64{len: st.cfg.dim, cap: st.cfg.dim}
-	defer {
-		unsafe { work.free() }
+	input := plan_pq_input(vec, st.cfg)!
+	sub_dim := st.cfg.dim / st.cfg.subspaces
+	src := uint(vec.data)
+	out := uint(dst.data)
+	mut cut := -1
+	if out > src && out - src < uint(vec.len) * sizeof(f64) {
+		width := uint(sub_dim) * sizeof(f64)
+		candidate := (out - src) / (width - 1)
+		cut = if candidate < uint(dst.len) { int(candidate) } else { dst.len - 1 }
 	}
-	_ = prepare_pq_vec_into(vec, mut work, st.cfg.dim, st.cfg.normalize, st.cfg.zero_norm)!
-	mut tmp := []u8{len: st.cfg.subspaces, cap: st.cfg.subspaces}
-	defer {
-		unsafe { tmp.free() }
+	// For aliased slices, write the prefix backward from the last code whose
+	// address is at or after its subspace start. Write the remaining suffix forward.
+	for s := cut; s >= 0; s-- {
+		dst[s] = st.best_pq_code(input, s, sub_dim)
 	}
-	st.encode_prepared_into(work, mut tmp)
-	for s in 0 .. st.cfg.subspaces {
-		dst[s] = tmp[s]
+	for s in cut + 1 .. dst.len {
+		dst[s] = st.best_pq_code(input, s, sub_dim)
 	}
 }
 

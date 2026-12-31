@@ -272,6 +272,43 @@ fn test_pq_exact_centroids_encode_reconstruct_and_retrain_rejected() ! {
 	}
 }
 
+fn test_pq_encode_subnormal_vector_with_aliased_output() ! {
+	bg := bctx.background()
+	cfg := PqConfig{
+		...make_pq_cfg(4, 4, 2, 65536)
+		normalize: .l2_normalize
+	}
+	mut q := new_quantized_index(cfg)!
+	defer {
+		q.destroy()
+	}
+	samples := [-1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0]
+	tiny := math.f64_from_bits(1)
+	v := [tiny, -tiny, tiny, -tiny]
+	mut backing := []f64{len: v.len}
+	mut expected := []u8{len: cfg.subspaces}
+	defer {
+		unsafe {
+			samples.free()
+			v.free()
+			backing.free()
+			expected.free()
+		}
+	}
+	_ = q.train(&bg, samples)!
+	q.add(1, v)!
+	q.get_codes_into(1, mut expected)!
+	offsets := [0, 13, 28]!
+	for offset in offsets {
+		for i, x in v {
+			backing[i] = x
+		}
+		mut dst := unsafe { (&u8(backing.data) + offset).vbytes(cfg.subspaces) }
+		q.encode_into(backing, mut dst)!
+		assert dst == expected
+	}
+}
+
 fn test_pq_duplicate_zero_mass_training_samples() ! {
 	bg := bctx.background()
 	mut q := new_quantized_index(make_pq_cfg(4, 2, 4, 65536))!
