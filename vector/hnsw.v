@@ -455,10 +455,23 @@ fn prepare_hnsw_vec(cfg HnswConfig, vec []f64, mut dst []f64) !f64 {
 	return norm
 }
 
-fn (st &HnswState) slot_dist_q(qvec []f64, q_norm f64, slot int) !f64 {
+// The graph lock pins the slab for a valid slot. V slicing would write to the shared buffer header.
+@[inline]
+fn (st &HnswState) slot_view(slot int) []f64 {
 	dim := st.cfg.dim
-	base := slot * dim
-	vec := st.vectors[base..base + dim]
+	return unsafe {
+		[]f64(array{
+			data:         &f64(st.vectors.data) + slot * dim
+			len:          dim
+			cap:          dim
+			element_size: sizeof(f64)
+			flags:        .nogrow | .nofree
+		})
+	}
+}
+
+fn (st &HnswState) slot_dist_q(qvec []f64, q_norm f64, slot int) !f64 {
+	vec := st.slot_view(slot)
 	if st.cfg.metric == .cosine {
 		norm := st.slot_norms[slot]
 		if !math.is_finite(q_norm) || !math.is_finite(norm) {
@@ -473,10 +486,8 @@ fn (st &HnswState) slot_dist_q(qvec []f64, q_norm f64, slot int) !f64 {
 }
 
 fn (st &HnswState) pair_dist(s1 int, s2 int) !f64 {
-	dim := st.cfg.dim
-	b1 := s1 * dim
 	norm := if st.cfg.metric == .cosine { st.slot_norms[s1] } else { 0.0 }
-	return st.slot_dist_q(st.vectors[b1..b1 + dim], norm, s2)
+	return st.slot_dist_q(st.slot_view(s1), norm, s2)
 }
 
 fn sample_level_from_rng(mut rng random.Rng, m int, max_levels int) int {
@@ -1055,9 +1066,7 @@ fn (mut st HnswState) apply_planned_links(new_slot int, lvl int, promote_slot in
 }
 
 fn (mut st HnswState) link_new_slot(new_slot int, lvl int) ! {
-	dim := st.cfg.dim
-	qbase := new_slot * dim
-	qvec := unsafe { st.vectors[qbase..qbase + dim] }
+	qvec := st.slot_view(new_slot)
 	q_norm := if st.cfg.metric == .cosine { st.slot_norms[new_slot] } else { 0.0 }
 	cap_l := if lvl < st.max_level { lvl + 1 } else { st.max_level + 1 }
 	mut planned := alloc_planned_links(cap_l)

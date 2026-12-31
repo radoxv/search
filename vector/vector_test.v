@@ -1163,12 +1163,13 @@ fn run_hnsw_graph_readers(h &HnswIndex, query []f64, hits []Neighbor, visited in
 		gate.destroy()
 		unsafe { free(gate) }
 	}
-	mut readers := []thread{cap: 6}
+	reader_count := 8
+	mut readers := []thread{cap: reader_count}
 	defer {
 		unsafe { readers.free() }
 	}
 	gate.lock()
-	for _ in 0 .. 6 {
+	for _ in 0 .. reader_count {
 		reader := h.clone_handle() or { panic(err) }
 		readers << spawn hnsw_graph_reader(reader, mut gate, query, hits, visited)
 	}
@@ -1201,6 +1202,38 @@ fn test_hnsw_concurrent_graph_readers_preserve_order_scores_and_visited_count() 
 		expected.destroy()
 	}
 	run_hnsw_graph_readers(&h, v, expected.neighbors_view(), expected.visited_nodes())
+}
+
+fn test_hnsw_concurrent_first_reads_after_slab_growth() ! {
+	ctx := bctx.background()
+	cfg := make_hnsw_cfg(33, .cosine, 262144)
+	mut h := new_hnsw_index(cfg)!
+	defer {
+		h.destroy()
+	}
+	mut flat := new_flat_index(make_flat_cfg(cfg.dim, cfg.metric, cfg.tie_break, 262144))!
+	defer {
+		flat.destroy()
+	}
+	mut v := []f64{len: cfg.dim}
+	defer {
+		unsafe { v.free() }
+	}
+	for i in 0 .. 17 {
+		for j in 0 .. v.len {
+			v[j] = f64((i * 17 + j * 13 + i * j) % 71 - 35) / 19.0
+		}
+		h.add(VectorId(i + 1), v)!
+		flat.add(VectorId(i + 1), v)!
+		if i == 0 || i == 16 {
+			// The oracle must not query HNSW before the first readers touch the new slab.
+			mut expected := flat.nearest(&ctx, v, i + 1)!
+			defer {
+				expected.destroy()
+			}
+			run_hnsw_graph_readers(&h, v, expected.neighbors_view(), i + 1)
+		}
+	}
 }
 
 fn test_flat_batched_nearest_bit_exact_and_prevalidation() ! {
