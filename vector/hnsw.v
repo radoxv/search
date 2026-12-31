@@ -6,6 +6,7 @@ import base.resources
 import collections.bitset
 import collections.hash
 import collections.tree
+import kernels.numeric
 import kernels.random
 import math
 import sync
@@ -75,8 +76,62 @@ fn sort_slot_cands_asc(mut arr []SlotCand, tie_break TieBreakPolicy) {
 	}
 }
 
-fn hnsw_entry_bytes(dim int, m int) u64 {
-	return u64(dim) * u64(8) + u64(m) * u64(16) + u64(32)
+fn hnsw_entry_bytes(cfg HnswConfig) u64 {
+	norm_bytes := if cfg.metric == .cosine { u64(sizeof(f64)) } else { u64(0) }
+	return u64(cfg.dim) * u64(8) + u64(cfg.m) * u64(16) + u64(32) + norm_bytes
+}
+
+const hnsw_visited_pool_cap = 4
+
+struct HnswVisited {
+mut:
+	marks []u64
+	gen   u64
+}
+
+// The graph lock pins slot capacity during checkout. The pool lock is never held during traversal.
+fn (mut st HnswState) take_visited() HnswVisited {
+	mut scratch := HnswVisited{}
+	st.visited_mtx.lock()
+	if st.visited_pool.len > 0 {
+		last := st.visited_pool.len - 1
+		scratch = st.visited_pool[last]
+		st.visited_pool[last] = HnswVisited{}
+		st.visited_pool.trim(last)
+	}
+	st.visited_mtx.unlock()
+	if scratch.marks.len < st.slot_cap {
+		scratch.destroy()
+		scratch.marks = []u64{len: st.slot_cap}
+	}
+	return scratch
+}
+
+fn (mut st HnswState) put_visited(scratch HnswVisited) {
+	st.visited_mtx.lock()
+	if st.visited_pool.len < hnsw_visited_pool_cap {
+		st.visited_pool << scratch
+		st.visited_mtx.unlock()
+		return
+	}
+	st.visited_mtx.unlock()
+	mut discarded := scratch
+	discarded.destroy()
+}
+
+fn (mut scratch HnswVisited) destroy() {
+	if scratch.marks.cap > 0 {
+		unsafe { scratch.marks.free() }
+	}
+	scratch.marks = []u64{}
+	scratch.gen = 0
+}
+
+fn (mut st HnswState) clear_visited_pool() {
+	for i in 0 .. st.visited_pool.len {
+		st.visited_pool[i].destroy()
+	}
+	st.visited_pool.clear()
 }
 
 fn alloc_hnsw_links_for_slot(lvl int, m int) [][]int {
@@ -176,9 +231,12 @@ fn new_hnsw_state(cfg HnswConfig) !&HnswState {
 		id_to_slot.destroy()
 		return err
 	}
-	mut mtx := sync.new_mutex()
+	mut visited_pool := []HnswVisited{cap: hnsw_visited_pool_cap}
+	unsafe { visited_pool.flags.set(.noslices) }
 	return &HnswState{
-		mtx:              mtx
+		mtx:              sync.new_rwmutex()
+		visited_mtx:      sync.new_mutex()
+		visited_pool:     visited_pool
 		refs:             1
 		closed:           false
 		cfg:              cfg
@@ -190,6 +248,7 @@ fn new_hnsw_state(cfg HnswConfig) !&HnswState {
 		has_active_lease: false
 		used_bytes:       0
 		vectors:          []f64{}
+		slot_norms:       []f64{}
 		slot_ids:         []VectorId{}
 		slot_levels:      []int{}
 		links:            [][][]int{}
@@ -204,8 +263,6 @@ fn new_hnsw_state(cfg HnswConfig) !&HnswState {
 		live_containers:  live_containers
 		slot_tombstones:  slot_tombstones
 		tomb_containers:  tomb_containers
-		visited_marks:    []u64{}
-		visited_gen:      0
 	}
 }
 
@@ -215,18 +272,20 @@ fn free_hnsw_state(mut st HnswState) {
 		st.has_active_lease = false
 	}
 	free_hnsw_links_range(mut st.links, st.total_slots)
+	st.clear_visited_pool()
 	unsafe {
+		st.visited_pool.free()
 		if st.vectors.cap > 0 {
 			st.vectors.free()
+		}
+		if st.slot_norms.cap > 0 {
+			st.slot_norms.free()
 		}
 		if st.slot_ids.cap > 0 {
 			st.slot_ids.free()
 		}
 		if st.slot_levels.cap > 0 {
 			st.slot_levels.free()
-		}
-		if st.visited_marks.cap > 0 {
-			st.visited_marks.free()
 		}
 	}
 	st.id_to_slot.destroy()
@@ -235,8 +294,10 @@ fn free_hnsw_state(mut st HnswState) {
 	st.slot_tombstones.destroy()
 	st.tomb_containers.destroy()
 	st.budget.destroy()
+	st.visited_mtx.destroy()
 	st.mtx.destroy()
 	unsafe {
+		free(st.visited_mtx)
 		free(st.mtx)
 		free(st)
 	}
@@ -257,13 +318,13 @@ pub fn (idx &HnswIndex) clone_handle() !HnswIndex {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
 	}
 	mut st := idx.state
-	st.mtx.lock()
+	st.mtx.rlock()
 	if st.closed {
-		st.mtx.unlock()
+		st.mtx.runlock()
 		return errors.new_literal(err_closed, .closed, 'hnsw index is closed')
 	}
 	_ = stdatomic.add_i64(&st.refs, 1)
-	st.mtx.unlock()
+	st.mtx.runlock()
 	return HnswIndex{
 		state:       st
 		initialized: true
@@ -294,7 +355,7 @@ fn (mut st HnswState) ensure_slot_cap(needed int) ! {
 	mut new_ids := []VectorId{len: new_cap, cap: new_cap}
 	mut new_lvls := []int{len: new_cap, cap: new_cap}
 	mut new_links := [][][]int{len: new_cap, cap: new_cap}
-	mut new_vis := []u64{len: new_cap, cap: new_cap}
+	mut new_norms := if st.cfg.metric == .cosine { []f64{len: new_cap} } else { []f64{} }
 	unsafe {
 		new_links.flags.set(.noslices)
 	}
@@ -307,7 +368,9 @@ fn (mut st HnswState) ensure_slot_cap(needed int) ! {
 			new_ids[i] = st.slot_ids[i]
 			new_lvls[i] = st.slot_levels[i]
 			new_links[i] = st.links[i]
-			new_vis[i] = st.visited_marks[i]
+			if st.cfg.metric == .cosine {
+				new_norms[i] = st.slot_norms[i]
+			}
 		}
 	}
 	unsafe {
@@ -323,15 +386,15 @@ fn (mut st HnswState) ensure_slot_cap(needed int) ! {
 		if st.links.cap > 0 {
 			st.links.free()
 		}
-		if st.visited_marks.cap > 0 {
-			st.visited_marks.free()
+		if st.slot_norms.cap > 0 {
+			st.slot_norms.free()
 		}
 	}
 	st.vectors = new_vecs
 	st.slot_ids = new_ids
 	st.slot_levels = new_lvls
 	st.links = new_links
-	st.visited_marks = new_vis
+	st.slot_norms = new_norms
 	st.slot_cap = new_cap
 }
 
@@ -353,29 +416,78 @@ fn (mut st HnswState) update_aggregate_lease(new_used u64) ! {
 	st.used_bytes = new_used
 }
 
-fn (mut st HnswState) next_visited_gen() u64 {
-	if st.visited_gen == max_u64 {
-		for i in 0 .. st.visited_marks.len {
-			st.visited_marks[i] = 0
+fn (mut scratch HnswVisited) next_gen() u64 {
+	if scratch.gen == max_u64 {
+		for i in 0 .. scratch.marks.len {
+			scratch.marks[i] = 0
 		}
-		st.visited_gen = 1
-		return 1
+		scratch.gen = 0
 	}
-	st.visited_gen++
-	return st.visited_gen
+	scratch.gen++
+	return scratch.gen
 }
 
-fn (st &HnswState) slot_dist(qvec []f64, slot int) !f64 {
+fn hnsw_cosine_norm(vec []f64) !f64 {
+	// For validated raw vectors, cache overflow as +Inf and reject it only when
+	// the old distance path would have computed a norm (raw .max_distance).
+	return numeric.norm_l2(vec, .propagate) or { return map_numeric_err(err) }
+}
+
+fn prepare_hnsw_vec(cfg HnswConfig, vec []f64, mut dst []f64) !f64 {
+	validate_vec(vec, cfg.dim)!
+	if cfg.normalize == .l2_normalize {
+		_ = normalize_into(vec, mut dst, cfg.zero_norm)!
+	} else {
+		copy(mut dst, vec)
+	}
+	if cfg.metric != .cosine {
+		return 0.0
+	}
+	norm := hnsw_cosine_norm(dst)!
+	if cfg.normalize == .raw && cfg.zero_norm == .reject {
+		if !math.is_finite(norm) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite vector element')
+		}
+		if norm == 0.0 {
+			return errors.new_literal(err_zero_norm, .invalid_input, 'zero-norm vector in cosine metric')
+		}
+	}
+	return norm
+}
+
+// The graph lock pins the slab for a valid slot. V slicing would write to the shared buffer header.
+@[inline]
+fn (st &HnswState) slot_view(slot int) []f64 {
 	dim := st.cfg.dim
-	base := slot * dim
-	return st.metric.distance(qvec, st.vectors[base..base + dim])
+	return unsafe {
+		[]f64(array{
+			data:         &f64(st.vectors.data) + slot * dim
+			len:          dim
+			cap:          dim
+			element_size: sizeof(f64)
+			flags:        .nogrow | .nofree
+		})
+	}
+}
+
+fn (st &HnswState) slot_dist_q(qvec []f64, q_norm f64, slot int) !f64 {
+	vec := st.slot_view(slot)
+	if st.cfg.metric == .cosine {
+		norm := st.slot_norms[slot]
+		if !math.is_finite(q_norm) || !math.is_finite(norm) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite vector element')
+		}
+		return cosine_from_norms(qvec, vec, q_norm, norm, st.cfg.fp_mode, st.cfg.zero_norm)
+	}
+	if st.cfg.metric == .l2_squared && st.cfg.fp_mode == .approx {
+		return l2_squared_approx_validated(qvec, vec)
+	}
+	return st.metric.distance(qvec, vec)
 }
 
 fn (st &HnswState) pair_dist(s1 int, s2 int) !f64 {
-	dim := st.cfg.dim
-	b1 := s1 * dim
-	b2 := s2 * dim
-	return st.metric.distance(st.vectors[b1..b1 + dim], st.vectors[b2..b2 + dim])
+	norm := if st.cfg.metric == .cosine { st.slot_norms[s1] } else { 0.0 }
+	return st.slot_dist_q(st.slot_view(s1), norm, s2)
 }
 
 fn sample_level_from_rng(mut rng random.Rng, m int, max_levels int) int {
@@ -401,14 +513,14 @@ fn (mut st HnswState) sample_level() !int {
 	return sample_level_from_rng(mut st.rng, st.cfg.m, st.cfg.max_levels)
 }
 
-fn (mut st HnswState) greedy_search_layer(qvec []f64, ep int, layer int) !int {
+fn (st &HnswState) greedy_search_layer(qvec []f64, q_norm f64, ep int, layer int) !int {
 	mut cur := ep
-	mut cur_dist := st.slot_dist(qvec, cur)!
+	mut cur_dist := st.slot_dist_q(qvec, q_norm, cur)!
 	for {
 		mut improved := false
 		adj := st.links[cur][layer]
 		for nb in adj {
-			d := st.slot_dist(qvec, nb)!
+			d := st.slot_dist_q(qvec, q_norm, nb)!
 			if d < cur_dist {
 				cur = nb
 				cur_dist = d
@@ -497,11 +609,11 @@ fn slot_max_heap_pop(mut h []SlotCand, tie TieBreakPolicy) SlotCand {
 	return top
 }
 
-fn (mut st HnswState) search_layer(qvec []f64, ep int, ef int, layer int, for_query bool, check_filter bool, allow_ids &bitset.Bitmap, exclude_slot int, mut out []SlotCand) !int {
+fn (st &HnswState) search_layer(qvec []f64, q_norm f64, ep int, ef int, layer int, for_query bool, check_filter bool, allow_ids &bitset.Bitmap, exclude_slot int, mut scratch HnswVisited, mut out []SlotCand) !int {
 	out.clear()
-	vgen := st.next_visited_gen()
-	st.visited_marks[ep] = vgen
-	ep_dist := st.slot_dist(qvec, ep)!
+	vgen := scratch.next_gen()
+	scratch.marks[ep] = vgen
+	ep_dist := st.slot_dist_q(qvec, q_norm, ep)!
 	mut visited_count := 1
 
 	eff_ef := if ef < st.total_slots { ef } else { st.total_slots }
@@ -545,11 +657,11 @@ fn (mut st HnswState) search_layer(qvec []f64, ep int, ef int, layer int, for_qu
 		}
 		adj := st.links[c.slot][layer]
 		for nb in adj {
-			if st.visited_marks[nb] == vgen {
+			if scratch.marks[nb] == vgen {
 				continue
 			}
-			st.visited_marks[nb] = vgen
-			d := st.slot_dist(qvec, nb)!
+			scratch.marks[nb] = vgen
+			d := st.slot_dist_q(qvec, q_norm, nb)!
 			visited_count++
 			nb_cand := SlotCand{
 				slot: nb
@@ -673,17 +785,17 @@ fn free_staged_prunes(mut prunes []StagedPrune) {
 	}
 }
 
-fn (st &HnswState) cand_pair_dist(s1 int, s2 int, new_slot int, new_vec []f64) !f64 {
+fn (st &HnswState) cand_pair_dist(s1 int, s2 int, new_slot int, new_vec []f64, new_norm f64) !f64 {
 	if s1 == new_slot {
-		return st.slot_dist(new_vec, s2)
+		return st.slot_dist_q(new_vec, new_norm, s2)
 	}
 	if s2 == new_slot {
-		return st.slot_dist(new_vec, s1)
+		return st.slot_dist_q(new_vec, new_norm, s1)
 	}
 	return st.pair_dist(s1, s2)
 }
 
-fn (st &HnswState) select_neighbors_with_new(cands []SlotCand, m_max int, new_slot int, new_vec []f64) ![]int {
+fn (st &HnswState) select_neighbors_with_new(cands []SlotCand, m_max int, new_slot int, new_vec []f64, new_norm f64) ![]int {
 	if cands.len <= m_max || st.cfg.neighbor_select == .simple {
 		n := if cands.len < m_max { cands.len } else { m_max }
 		mut sel := []int{len: n, cap: n}
@@ -707,7 +819,7 @@ fn (st &HnswState) select_neighbors_with_new(cands []SlotCand, m_max int, new_sl
 		}
 		mut good := true
 		for r in selected {
-			d_er := st.cand_pair_dist(c.slot, r, new_slot, new_vec) or {
+			d_er := st.cand_pair_dist(c.slot, r, new_slot, new_vec, new_norm) or {
 				unsafe { selected.free() }
 				return err
 			}
@@ -731,7 +843,7 @@ fn (st &HnswState) select_neighbors_with_new(cands []SlotCand, m_max int, new_sl
 	return selected
 }
 
-fn (st &HnswState) stage_reciprocal_prunes(new_slot int, new_id VectorId, new_vec []f64, exclude_slot int, per_layer [][]int, mut prunes []StagedPrune) ! {
+fn (st &HnswState) stage_reciprocal_prunes(new_slot int, new_id VectorId, new_vec []f64, new_norm f64, exclude_slot int, per_layer [][]int, mut prunes []StagedPrune) ! {
 	for l := per_layer.len - 1; l >= 0; l-- {
 		m_max := if l == 0 { st.cfg.m * 2 } else { st.cfg.m }
 		for nb in per_layer[l] {
@@ -766,7 +878,7 @@ fn (st &HnswState) stage_reciprocal_prunes(new_slot int, new_id VectorId, new_ve
 					live_cands << sc
 				}
 			}
-			d_new := st.slot_dist(new_vec, nb) or {
+			d_new := st.slot_dist_q(new_vec, new_norm, nb) or {
 				unsafe {
 					live_cands.free()
 					tomb_cands.free()
@@ -779,7 +891,7 @@ fn (st &HnswState) stage_reciprocal_prunes(new_slot int, new_id VectorId, new_ve
 				id:   new_id
 			}
 			sort_slot_cands_asc(mut live_cands, st.cfg.tie_break)
-			selected := st.select_neighbors_with_new(live_cands, m_max, new_slot, new_vec) or {
+			selected := st.select_neighbors_with_new(live_cands, m_max, new_slot, new_vec, new_norm) or {
 				unsafe {
 					live_cands.free()
 					tomb_cands.free()
@@ -847,10 +959,10 @@ fn free_planned_links(mut per_layer [][]int) {
 	}
 }
 
-fn (mut st HnswState) plan_links_from_entry(qvec []f64, lvl int, ep int, ep_lvl int, exclude_slot int, mut per_layer [][]int) ! {
+fn (mut st HnswState) plan_links_from_entry(qvec []f64, q_norm f64, lvl int, ep int, ep_lvl int, exclude_slot int, mut per_layer [][]int) ! {
 	mut cur_ep := ep
 	for l := ep_lvl; l > lvl; l-- {
-		cur_ep = st.greedy_search_layer(qvec, cur_ep, l)!
+		cur_ep = st.greedy_search_layer(qvec, q_norm, cur_ep, l)!
 	}
 	start_l := if lvl < ep_lvl { lvl } else { ep_lvl }
 	cands_cap := if st.cfg.ef_construction < st.total_slots {
@@ -868,9 +980,13 @@ fn (mut st HnswState) plan_links_from_entry(qvec []f64, lvl int, ep int, ep_lvl 
 	for _ in 0 .. start_l + 1 {
 		per_layer << []int{}
 	}
+	mut scratch := st.take_visited()
+	defer {
+		st.put_visited(scratch)
+	}
 	for l := start_l; l >= 0; l-- {
-		_ = st.search_layer(qvec, cur_ep, st.cfg.ef_construction, l, false, false, unsafe { nil },
-			exclude_slot, mut cands)!
+		_ = st.search_layer(qvec, q_norm, cur_ep, st.cfg.ef_construction, l, false, false,
+			unsafe { nil }, exclude_slot, mut scratch, mut cands)!
 		m_max := if l == 0 { st.cfg.m * 2 } else { st.cfg.m }
 		per_layer[l] = st.select_neighbors(cands, m_max)!
 		if cands.len > 0 {
@@ -879,11 +995,11 @@ fn (mut st HnswState) plan_links_from_entry(qvec []f64, lvl int, ep int, ep_lvl 
 	}
 }
 
-fn (mut st HnswState) plan_links_for_vec(qvec []f64, lvl int, exclude_slot int, mut per_layer [][]int) !(int, int) {
+fn (mut st HnswState) plan_links_for_vec(qvec []f64, q_norm f64, lvl int, exclude_slot int, mut per_layer [][]int) !(int, int) {
 	if st.live_count == 0 || st.entry_slot < 0 || (exclude_slot >= 0 && st.live_count == 1) {
 		return -1, -1
 	}
-	st.plan_links_from_entry(qvec, lvl, st.entry_slot, st.max_level, exclude_slot, mut per_layer)!
+	st.plan_links_from_entry(qvec, q_norm, lvl, st.entry_slot, st.max_level, exclude_slot, mut per_layer)!
 	if per_layer.len > 0 && per_layer[0].len == 0
 		&& (st.slot_tombstones.contains(u32(st.entry_slot)) || st.entry_slot == exclude_slot) {
 		// Tombstoned/replaced entry reached no live layer-0 nodes; promote the highest-level
@@ -903,7 +1019,7 @@ fn (mut st HnswState) plan_links_for_vec(qvec []f64, lvl int, exclude_slot int, 
 		if best_slot < 0 {
 			return -1, -1
 		}
-		st.plan_links_from_entry(qvec, lvl, best_slot, best_lvl, exclude_slot, mut per_layer)!
+		st.plan_links_from_entry(qvec, q_norm, lvl, best_slot, best_lvl, exclude_slot, mut per_layer)!
 		return best_slot, best_lvl
 	}
 	return -1, -1
@@ -950,9 +1066,8 @@ fn (mut st HnswState) apply_planned_links(new_slot int, lvl int, promote_slot in
 }
 
 fn (mut st HnswState) link_new_slot(new_slot int, lvl int) ! {
-	dim := st.cfg.dim
-	qbase := new_slot * dim
-	qvec := unsafe { st.vectors[qbase..qbase + dim] }
+	qvec := st.slot_view(new_slot)
+	q_norm := if st.cfg.metric == .cosine { st.slot_norms[new_slot] } else { 0.0 }
 	cap_l := if lvl < st.max_level { lvl + 1 } else { st.max_level + 1 }
 	mut planned := alloc_planned_links(cap_l)
 	mut prunes := alloc_staged_prunes(st.cfg.m * 2)
@@ -960,8 +1075,8 @@ fn (mut st HnswState) link_new_slot(new_slot int, lvl int) ! {
 		free_staged_prunes(mut prunes)
 		free_planned_links(mut planned)
 	}
-	promote_slot, promote_lvl := st.plan_links_for_vec(qvec, lvl, -1, mut planned)!
-	st.stage_reciprocal_prunes(new_slot, st.slot_ids[new_slot], qvec, -1, planned, mut prunes)!
+	promote_slot, promote_lvl := st.plan_links_for_vec(qvec, q_norm, lvl, -1, mut planned)!
+	st.stage_reciprocal_prunes(new_slot, st.slot_ids[new_slot], qvec, q_norm, -1, planned, mut prunes)!
 	st.apply_planned_links(new_slot, lvl, promote_slot, promote_lvl, planned, prunes)
 }
 
@@ -998,8 +1113,8 @@ fn prepare_hnsw_locked(mut st HnswState, id VectorId, vec []f64, is_upsert bool)
 			unsafe { pvec.free() }
 		}
 	}
-	prepare_vec_into(vec, mut pvec, st.cfg.dim, st.cfg.metric, st.cfg.normalize, st.cfg.zero_norm)!
-	lease := st.budget.acquire(hnsw_entry_bytes(st.cfg.dim, st.cfg.m)) or {
+	norm := prepare_hnsw_vec(st.cfg, vec, mut pvec)!
+	lease := st.budget.acquire(hnsw_entry_bytes(st.cfg)) or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'hnsw memory_budget_bytes exceeded')
 	}
@@ -1007,6 +1122,7 @@ fn prepare_hnsw_locked(mut st HnswState, id VectorId, vec []f64, is_upsert bool)
 	return PreparedVector{
 		id:          id
 		vec:         pvec
+		hnsw_norm:   norm
 		lease:       lease
 		has_lease:   true
 		is_upsert:   is_upsert
@@ -1057,8 +1173,8 @@ fn commit_hnsw_locked(mut st HnswState, mut p PreparedVector) ! {
 		free_staged_prunes(mut prunes)
 		free_planned_links(mut planned)
 	}
-	promote_slot, promote_lvl := st.plan_links_for_vec(p.vec, lvl, old_slot, mut planned)!
-	st.stage_reciprocal_prunes(new_slot, p.id, p.vec, old_slot, planned, mut prunes)!
+	promote_slot, promote_lvl := st.plan_links_for_vec(p.vec, p.hnsw_norm, lvl, old_slot, mut planned)!
+	st.stage_reciprocal_prunes(new_slot, p.id, p.vec, p.hnsw_norm, old_slot, planned, mut prunes)!
 
 	st.ensure_slot_cap(new_slot + 1)!
 	st.links[new_slot] = alloc_hnsw_links_for_slot(lvl, st.cfg.m)
@@ -1066,6 +1182,9 @@ fn commit_hnsw_locked(mut st HnswState, mut p PreparedVector) ! {
 	base := new_slot * dim
 	for i in 0 .. dim {
 		st.vectors[base + i] = p.vec[i]
+	}
+	if st.cfg.metric == .cosine {
+		st.slot_norms[new_slot] = p.hnsw_norm
 	}
 	st.slot_ids[new_slot] = p.id
 	st.slot_levels[new_slot] = lvl
@@ -1097,7 +1216,7 @@ fn commit_hnsw_locked(mut st HnswState, mut p PreparedVector) ! {
 		errors.destroy_error(err)
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'hnsw id map capacity exceeded')
 	}
-	new_used := st.used_bytes + hnsw_entry_bytes(dim, st.cfg.m)
+	new_used := st.used_bytes + hnsw_entry_bytes(st.cfg)
 	if p.has_lease {
 		p.lease.close()
 		p.has_lease = false
@@ -1259,6 +1378,7 @@ pub fn (mut idx HnswIndex) compact(ctx &bctx.Context) !int {
 		}
 		free_hnsw_links_range(mut st.links, st.total_slots)
 		st.links = [][][]int{}
+		st.clear_visited_pool()
 		unsafe {
 			if st.vectors.cap > 0 {
 				st.vectors.free()
@@ -1269,14 +1389,14 @@ pub fn (mut idx HnswIndex) compact(ctx &bctx.Context) !int {
 			if st.slot_levels.cap > 0 {
 				st.slot_levels.free()
 			}
-			if st.visited_marks.cap > 0 {
-				st.visited_marks.free()
+			if st.slot_norms.cap > 0 {
+				st.slot_norms.free()
 			}
 		}
 		st.vectors = []f64{}
 		st.slot_ids = []VectorId{}
 		st.slot_levels = []int{}
-		st.visited_marks = []u64{}
+		st.slot_norms = []f64{}
 		st.slot_cap = 0
 		st.total_slots = 0
 		st.tombstone_count = 0
@@ -1311,12 +1431,18 @@ pub fn (mut idx HnswIndex) compact(ctx &bctx.Context) !int {
 			free_hnsw_state(mut tst)
 			return err
 		}
-		tst.links[ns] = alloc_hnsw_links_for_slot(lvl, st.cfg.m)
 		src_b := s * dim
 		dst_b := ns * dim
 		for i in 0 .. dim {
 			tst.vectors[dst_b + i] = st.vectors[src_b + i]
 		}
+		if st.cfg.metric == .cosine {
+			tst.slot_norms[ns] = hnsw_cosine_norm(tst.vectors[dst_b..dst_b + dim]) or {
+				free_hnsw_state(mut tst)
+				return err
+			}
+		}
+		tst.links[ns] = alloc_hnsw_links_for_slot(lvl, st.cfg.m)
 		vid := st.slot_ids[s]
 		tst.slot_ids[ns] = vid
 		tst.slot_levels[ns] = lvl
@@ -1345,7 +1471,7 @@ pub fn (mut idx HnswIndex) compact(ctx &bctx.Context) !int {
 		free_hnsw_state(mut tst)
 		return err
 	}
-	tst.update_aggregate_lease(u64(tst.live_count) * hnsw_entry_bytes(dim, st.cfg.m)) or {
+	tst.update_aggregate_lease(u64(tst.live_count) * hnsw_entry_bytes(st.cfg)) or {
 		free_hnsw_state(mut tst)
 		return err
 	}
@@ -1356,6 +1482,7 @@ pub fn (mut idx HnswIndex) compact(ctx &bctx.Context) !int {
 		st.has_active_lease = false
 	}
 	free_hnsw_links_range(mut st.links, st.total_slots)
+	st.clear_visited_pool()
 	unsafe {
 		if st.vectors.cap > 0 {
 			st.vectors.free()
@@ -1366,8 +1493,8 @@ pub fn (mut idx HnswIndex) compact(ctx &bctx.Context) !int {
 		if st.slot_levels.cap > 0 {
 			st.slot_levels.free()
 		}
-		if st.visited_marks.cap > 0 {
-			st.visited_marks.free()
+		if st.slot_norms.cap > 0 {
+			st.slot_norms.free()
 		}
 	}
 	st.id_to_slot.destroy()
@@ -1383,11 +1510,10 @@ pub fn (mut idx HnswIndex) compact(ctx &bctx.Context) !int {
 	st.used_bytes = tst.used_bytes
 
 	st.vectors = tst.vectors
+	st.slot_norms = tst.slot_norms
 	st.slot_ids = tst.slot_ids
 	st.slot_levels = tst.slot_levels
 	st.links = tst.links
-	st.visited_marks = tst.visited_marks
-	st.visited_gen = tst.visited_gen
 	st.slot_cap = tst.slot_cap
 	st.total_slots = tst.total_slots
 	st.live_count = tst.live_count
@@ -1408,10 +1534,10 @@ pub fn (mut idx HnswIndex) compact(ctx &bctx.Context) !int {
 	tst.has_active_lease = false
 	tst.used_bytes = 0
 	tst.vectors = []f64{}
+	tst.slot_norms = []f64{}
 	tst.slot_ids = []VectorId{}
 	tst.slot_levels = []int{}
 	tst.links = [][][]int{}
-	tst.visited_marks = []u64{}
 	tst.slot_cap = 0
 	tst.total_slots = 0
 	tst.live_count = 0
@@ -1430,9 +1556,9 @@ pub fn (idx &HnswIndex) contains(id VectorId) bool {
 		return false
 	}
 	mut st := idx.state
-	st.mtx.lock()
+	st.mtx.rlock()
 	defer {
-		st.mtx.unlock()
+		st.mtx.runlock()
 	}
 	if st.closed {
 		return false
@@ -1449,9 +1575,9 @@ pub fn (idx &HnswIndex) get_vector_into(id VectorId, mut dst []f64) ! {
 		return errors.new_literal(err_invalid_id, .invalid_input, 'vector id must be non-zero')
 	}
 	mut st := idx.state
-	st.mtx.lock()
+	st.mtx.rlock()
 	defer {
-		st.mtx.unlock()
+		st.mtx.runlock()
 	}
 	if st.closed {
 		return errors.new_literal(err_closed, .closed, 'hnsw index is closed')
@@ -1474,9 +1600,9 @@ pub fn (idx &HnswIndex) len() int {
 		return 0
 	}
 	mut st := idx.state
-	st.mtx.lock()
+	st.mtx.rlock()
 	defer {
-		st.mtx.unlock()
+		st.mtx.runlock()
 	}
 	return st.live_count
 }
@@ -1487,9 +1613,9 @@ pub fn (idx &HnswIndex) tombstone_count() int {
 		return 0
 	}
 	mut st := idx.state
-	st.mtx.lock()
+	st.mtx.rlock()
 	defer {
-		st.mtx.unlock()
+		st.mtx.runlock()
 	}
 	return st.tombstone_count
 }
@@ -1508,9 +1634,9 @@ pub fn (idx &HnswIndex) stats() HnswStats {
 		return HnswStats{}
 	}
 	mut st := idx.state
-	st.mtx.lock()
+	st.mtx.rlock()
 	defer {
-		st.mtx.unlock()
+		st.mtx.runlock()
 	}
 	return HnswStats{
 		live_count:         st.live_count
@@ -1537,7 +1663,7 @@ fn adaptive_exact_cutoff(live_n u64, ef_search int, m int) u64 {
 	return cut
 }
 
-fn (st &HnswState) exact_filtered_scan_locked(ctx &bctx.Context, qbuf []f64, k int, allow_ids &bitset.Bitmap) !SearchResult {
+fn (st &HnswState) exact_filtered_scan_locked(ctx &bctx.Context, qbuf []f64, q_norm f64, k int, allow_ids &bitset.Bitmap) !SearchResult {
 	cap_k := if k < st.live_count { k } else { st.live_count }
 	max_cmp := if st.cfg.tie_break == .id_asc { cmp_slot_max_asc } else { cmp_slot_max_desc }
 	mut heap := tree.new_heap[SlotCand](tree.HeapConfig{
@@ -1568,7 +1694,7 @@ fn (st &HnswState) exact_filtered_scan_locked(ctx &bctx.Context, qbuf []f64, k i
 				if st.slot_tombstones.contains(u32(slot)) {
 					continue
 				}
-				d := st.slot_dist(qbuf, slot)!
+				d := st.slot_dist_q(qbuf, q_norm, slot)!
 				visited++
 				sc := SlotCand{
 					slot: slot
@@ -1602,7 +1728,7 @@ fn (st &HnswState) exact_filtered_scan_locked(ctx &bctx.Context, qbuf []f64, k i
 			if !allow_ids.contains(u32(vid)) {
 				continue
 			}
-			d := st.slot_dist(qbuf, slot)!
+			d := st.slot_dist_q(qbuf, q_norm, slot)!
 			visited++
 			sc := SlotCand{
 				slot: slot
@@ -1654,9 +1780,9 @@ fn (idx &HnswIndex) nearest_impl(ctx &bctx.Context, query []f64, k int, allow_id
 		return errors.new_literal(err_uninitialized, .invalid_input, 'filter bitmap is uninitialized')
 	}
 	mut st := idx.state
-	st.mtx.lock()
+	st.mtx.rlock()
 	defer {
-		st.mtx.unlock()
+		st.mtx.runlock()
 	}
 	if st.closed {
 		return errors.new_literal(err_closed, .closed, 'hnsw index is closed')
@@ -1666,7 +1792,7 @@ fn (idx &HnswIndex) nearest_impl(ctx &bctx.Context, query []f64, k int, allow_id
 	defer {
 		unsafe { qbuf.free() }
 	}
-	prepare_vec_into(query, mut qbuf, dim, st.cfg.metric, st.cfg.normalize, st.cfg.zero_norm)!
+	q_norm := prepare_hnsw_vec(st.cfg, query, mut qbuf)!
 	if st.live_count == 0 || st.entry_slot < 0 || (check_filter && allow_ids.cardinality() == 0) {
 		return new_search_result_with_plan([]Neighbor{}, 0, .exact_flat)
 	}
@@ -1688,12 +1814,12 @@ fn (idx &HnswIndex) nearest_impl(ctx &bctx.Context, query []f64, k int, allow_id
 			}
 		}
 		if use_exact {
-			return st.exact_filtered_scan_locked(ctx, qbuf, k, allow_ids)
+			return st.exact_filtered_scan_locked(ctx, qbuf, q_norm, k, allow_ids)
 		}
 	}
 	mut cur_ep := st.entry_slot
 	for l := st.max_level; l >= 1; l-- {
-		cur_ep = st.greedy_search_layer(qbuf, cur_ep, l)!
+		cur_ep = st.greedy_search_layer(qbuf, q_norm, cur_ep, l)!
 	}
 	check_ctx(ctx)!
 	cands_cap := if opts.ef_search < st.live_count { opts.ef_search } else { st.live_count }
@@ -1704,8 +1830,12 @@ fn (idx &HnswIndex) nearest_impl(ctx &bctx.Context, query []f64, k int, allow_id
 	defer {
 		unsafe { cands.free() }
 	}
-	mut visited := st.search_layer(qbuf, cur_ep, opts.ef_search, 0, true, check_filter, allow_ids,
-		-1, mut cands)!
+	mut scratch := st.take_visited()
+	defer {
+		st.put_visited(scratch)
+	}
+	mut visited := st.search_layer(qbuf, q_norm, cur_ep, opts.ef_search, 0, true, check_filter,
+		allow_ids, -1, mut scratch, mut cands)!
 	// If selective filter yielded fewer than k allowed live hits, scan unvisited allowed IDs.
 	if check_filter && cands.len < k {
 		fb_k := if k < st.live_count { k } else { st.live_count }
@@ -1722,7 +1852,7 @@ fn (idx &HnswIndex) nearest_impl(ctx &bctx.Context, query []f64, k int, allow_id
 				fallback_heap.push(c)!
 			}
 		}
-		vgen := st.visited_gen
+		vgen := scratch.gen
 		mut checked := 0
 		if allow_ids.cardinality() <= u64(st.total_slots) {
 			mut it := allow_ids.iter()
@@ -1736,11 +1866,11 @@ fn (idx &HnswIndex) nearest_impl(ctx &bctx.Context, query []f64, k int, allow_id
 					continue
 				}
 				if slot := st.id_to_slot.get(u64(aid)) {
-					if st.visited_marks[slot] == vgen || st.slot_tombstones.contains(u32(slot)) {
+					if scratch.marks[slot] == vgen || st.slot_tombstones.contains(u32(slot)) {
 						continue
 					}
-					st.visited_marks[slot] = vgen
-					d := st.slot_dist(qbuf, slot)!
+					scratch.marks[slot] = vgen
+					d := st.slot_dist_q(qbuf, q_norm, slot)!
 					visited++
 					sc := SlotCand{
 						slot: slot
@@ -1766,15 +1896,15 @@ fn (idx &HnswIndex) nearest_impl(ctx &bctx.Context, query []f64, k int, allow_id
 				if (slot & 255) == 255 {
 					check_ctx(ctx)!
 				}
-				if st.visited_marks[slot] == vgen || st.slot_tombstones.contains(u32(slot)) {
+				if scratch.marks[slot] == vgen || st.slot_tombstones.contains(u32(slot)) {
 					continue
 				}
 				vid := st.slot_ids[slot]
 				if !allow_ids.contains(u32(vid)) {
 					continue
 				}
-				st.visited_marks[slot] = vgen
-				d := st.slot_dist(qbuf, slot)!
+				scratch.marks[slot] = vgen
+				d := st.slot_dist_q(qbuf, q_norm, slot)!
 				visited++
 				sc := SlotCand{
 					slot: slot

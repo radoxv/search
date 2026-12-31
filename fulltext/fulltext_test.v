@@ -1496,6 +1496,91 @@ fn test_shadow_migration_contract_quota_catchup_and_cutover() ! {
 	assert live_u16.doc_count() == 2
 }
 
+fn test_exact_bm25_text_term_and_repeated_phrase_match_ranker_bits() ! {
+	ctx := bctx.background()
+	params := [
+		Bm25Params{ k1: 1.2, b: 0.75, idf_mode: .lucene_non_negative },
+		Bm25Params{ k1: 0.8, b: 0.75, idf_mode: .robertson_classic },
+	]!
+	for bm25 in params {
+		cfg := IndexConfig{
+			...make_ft_cfg(.with_positions, .doc_id_asc, 8388608, []string{})
+			bm25:     bm25
+			max_docs: 256
+		}
+		mut idx := new_index(cfg)!
+		defer {
+			idx.destroy()
+		}
+		idx.add(Document{ id: 250, body: 'alpha alpha gamma beta delta delta delta' })!
+		for id in 10 .. 202 {
+			idx.add(Document{ id: DocId(id), body: 'alpha alpha delta' })!
+		}
+		idx.add(Document{ id: 2, body: 'gamma alpha beta gamma gamma' })!
+		idx.upsert(Document{ id: 2, body: 'gamma alpha beta gamma delta delta' })!
+		idx.add(Document{ id: 300, body: 'beta beta delta delta' })!
+		idx.add(Document{ id: 301, body: 'gamma gamma alpha' })!
+		_ = idx.remove(301)!
+
+		mut filter := bitset.new_bitmap(bitset.BitmapConfig{ max_containers: 4 })!
+		defer {
+			filter.destroy()
+		}
+		filter_ids := [u32(2), 250, 300, 301]!
+		for id in filter_ids {
+			bitmap_add_u32(mut filter, id)!
+		}
+		ranker := new_ranker(bm25, cfg.tie_break)!
+		avgdl := 593.0 / 195.0
+		score_2 := ranker.score_term(2, 6, avgdl, 2, 195)! +
+			ranker.score_term(1, 6, avgdl, 194, 195)! +
+			ranker.score_term(1, 6, avgdl, 3, 195)!
+		score_250 := ranker.score_term(1, 7, avgdl, 2, 195)! +
+			ranker.score_term(2, 7, avgdl, 194, 195)! +
+			ranker.score_term(1, 7, avgdl, 3, 195)!
+		score_300 := ranker.score_term(2, 4, avgdl, 3, 195)!
+		opts := SearchOptions{ top_k: 8, threshold: .none_threshold }
+		query := 'gamma alpha beta gamma'
+		mut filtered := idx.search_text_filtered(&ctx, query, .any_term, &filter, opts)!
+		mut text_all := idx.search_text(&ctx, query, .all_terms, opts)!
+		mut term := term_query(query, cfg.query_limits)!
+		mut phrase := phrase_query(query, cfg.query_limits)!
+		mut term_hits := idx.search(&ctx, &term, opts)!
+		mut phrase_hits := idx.search(&ctx, &phrase, opts)!
+		defer {
+			phrase_hits.destroy()
+			term_hits.destroy()
+			phrase.destroy()
+			term.destroy()
+			text_all.destroy()
+			filtered.destroy()
+		}
+		assert filtered.len() == 3 && filtered.total_matched() == 3
+		for hit in filtered.hits_view() {
+			expected := match hit.doc_id {
+				2 { score_2 }
+				250 { score_250 }
+				300 { score_300 }
+				else { math.nan() }
+			}
+			assert math.f64_bits(hit.score) == math.f64_bits(expected)
+			assert hit.matched_terms == if hit.doc_id == 300 { 1 } else { 3 }
+		}
+		assert text_all.len() == 2 && term_hits.len() == 2
+		for i, hit in term_hits.hits_view() {
+			other := text_all.at(i)!
+			assert hit.doc_id == other.doc_id && hit.matched_terms == 3
+			assert math.f64_bits(hit.score) == math.f64_bits(other.score)
+			expected := if hit.doc_id == 2 { score_2 } else { score_250 }
+			assert math.f64_bits(hit.score) == math.f64_bits(expected)
+		}
+		assert phrase_hits.len() == 1
+		hit := phrase_hits.at(0)!
+		assert hit.doc_id == 2 && hit.matched_terms == 3
+		assert math.f64_bits(hit.score) == math.f64_bits(score_2)
+	}
+}
+
 fn test_bmw_count_mode_bit_exact_and_robertson_fallback() ! {
 	bg := bctx.background()
 	mut cfg := make_ft_cfg(.term_freq_only, .doc_id_asc, 8388608, []string{})

@@ -8,6 +8,7 @@ import kernels
 import kernels.random
 import math
 import storage
+import sync
 import sync.stdatomic
 
 fn make_flat_cfg(dim int, metric MetricKind, tie TieBreakPolicy, budget u64) FlatConfig {
@@ -735,10 +736,7 @@ fn test_flat_roaring_container_preflight_atomic() ! {
 }
 
 fn test_hnsw_distance_overflow_commit_atomic() ! {
-	mut idx := new_hnsw_index(make_hnsw_cfg(2, .l2_squared, 262144))!
-	defer {
-		idx.destroy()
-	}
+	ctx := bctx.background()
 	v1 := [0.0, 0.0]
 	v_huge := [1e200, 1e200]
 	defer {
@@ -747,18 +745,35 @@ fn test_hnsw_distance_overflow_commit_atomic() ! {
 			v_huge.free()
 		}
 	}
-	idx.add(1, v1)!
-	used_before := idx.stats().memory_used_bytes
-	if _ := idx.add(2, v_huge) {
-		assert false
-	} else {
-		assert errors.code_of(err) == err_nan_or_inf
-		errors.destroy_error(err)
+	modes := [kernels.FpMode.strict, .approx]!
+	for mode in modes {
+		mut idx := new_hnsw_index(HnswConfig{
+			...make_hnsw_cfg(2, .l2_squared, 262144)
+			fp_mode: mode
+		})!
+		defer {
+			idx.destroy()
+		}
+		idx.add(1, v1)!
+		used_before := idx.stats().memory_used_bytes
+		if _ := idx.add(2, v_huge) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_nan_or_inf
+			errors.destroy_error(err)
+		}
+		assert idx.len() == 1
+		assert !idx.contains(2)
+		assert idx.stats().total_slots == 1
+		assert idx.stats().memory_used_bytes == used_before
+		if mut r := idx.nearest(&ctx, v_huge, 1, HnswSearchOptions{ ef_search: 4 }) {
+			r.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_nan_or_inf
+			errors.destroy_error(err)
+		}
 	}
-	assert idx.len() == 1
-	assert !idx.contains(2)
-	assert idx.stats().total_slots == 1
-	assert idx.stats().memory_used_bytes == used_before
 }
 
 fn rewrap_corrupt_payload(payload []u8) ![]u8 {
@@ -979,6 +994,245 @@ fn vec_test_bm_add(mut bm bitset.Bitmap, id u32) {
 	if _ := bm.add(id) {
 	} else {
 		errors.destroy_error(err)
+	}
+}
+
+fn assert_hnsw_distance_bits(h &HnswIndex, cfg HnswConfig, query []f64) ! {
+	ctx := bctx.background()
+	mut q := []f64{len: cfg.dim}
+	mut stored := []f64{len: cfg.dim}
+	defer {
+		unsafe {
+			q.free()
+			stored.free()
+		}
+	}
+	if cfg.normalize == .l2_normalize {
+		_ = normalize_into(query, mut q, cfg.zero_norm)!
+	} else {
+		copy(mut q, query)
+	}
+	metric := Metric{
+		kind:      cfg.metric
+		fp_mode:   cfg.fp_mode
+		zero_norm: cfg.zero_norm
+	}
+	mut r := h.nearest(&ctx, query, h.len(), HnswSearchOptions{ ef_search: 64 })!
+	defer {
+		r.destroy()
+	}
+	assert r.len() == h.len()
+	for hit in r.neighbors_view() {
+		h.get_vector_into(hit.id, mut stored)!
+		expected := metric.distance(q, stored)!
+		assert math.f64_bits(hit.distance) == math.f64_bits(expected)
+	}
+}
+
+fn test_hnsw_cached_distances_match_metric_bits_after_upsert_compact_and_decode() ! {
+	ctx := bctx.background()
+	query := [0.3, -0.7, 0.2, 1.0, -0.4, 0.1, 0.2, -1.1, 0.6]
+	zero := []f64{len: query.len}
+	defer {
+		unsafe {
+			query.free()
+			zero.free()
+		}
+	}
+	configs := [
+		HnswConfig{
+			...make_hnsw_cfg(query.len, .cosine, 262144)
+			normalize: .l2_normalize
+		},
+		HnswConfig{
+			...make_hnsw_cfg(query.len, .cosine, 262144)
+			fp_mode:   .approx
+			zero_norm: .max_distance
+		},
+		HnswConfig{
+			...make_hnsw_cfg(query.len, .l2_squared, 262144)
+			fp_mode: .approx
+		},
+	]!
+	for cfg in configs {
+		mut h := new_hnsw_index(cfg)!
+		defer {
+			h.destroy()
+		}
+		mut v := []f64{len: cfg.dim}
+		defer {
+			unsafe { v.free() }
+		}
+		for i in 0 .. 24 {
+			for j in 0 .. v.len {
+				v[j] = f64((i * 29 + j * 13 + i * j) % 67 - 33) / 17.0
+			}
+			h.add(VectorId(i + 1), v)!
+		}
+		h.upsert(3, query)!
+		if cfg.zero_norm == .max_distance {
+			h.upsert(4, zero)!
+		}
+		assert_hnsw_distance_bits(&h, cfg, query)!
+		_ = h.remove(1)!
+		assert h.compact(&ctx)! >= 2
+		assert_hnsw_distance_bits(&h, cfg, query)!
+		raw := h.encode_bytes()!
+		defer {
+			unsafe { raw.free() }
+		}
+		mut decoded := decode_hnsw_bytes(raw, cfg)!
+		defer {
+			decoded.destroy()
+		}
+		assert_hnsw_distance_bits(&decoded, cfg, query)!
+		if cfg.zero_norm == .max_distance {
+			assert_hnsw_distance_bits(&decoded, cfg, zero)!
+		}
+	}
+}
+
+fn test_hnsw_raw_cosine_overflow_is_rejected_only_when_evaluated() ! {
+	ctx := bctx.background()
+	cfg := HnswConfig{
+		...make_hnsw_cfg(2, .cosine, 262144)
+		zero_norm: .max_distance
+	}
+	large := [1.5e308, 1.5e308]
+	zero := [0.0, 0.0]
+	defer {
+		unsafe {
+			large.free()
+			zero.free()
+		}
+	}
+	mut h := new_hnsw_index(cfg)!
+	defer {
+		h.destroy()
+	}
+	opts := HnswSearchOptions{ ef_search: 4 }
+	mut empty := h.nearest(&ctx, large, 1, opts)!
+	assert empty.len() == 0
+	empty.destroy()
+	h.add(1, large)!
+	raw := h.encode_bytes()!
+	defer {
+		unsafe { raw.free() }
+	}
+	mut decoded := decode_hnsw_bytes(raw, cfg)!
+	defer {
+		decoded.destroy()
+	}
+	if mut r := decoded.nearest(&ctx, zero, 1, opts) {
+		r.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+}
+
+fn hnsw_graph_reader(handle HnswIndex, mut gate &sync.Mutex, query []f64, expected []Neighbor, visited int) {
+	mut h := handle
+	gate.lock()
+	gate.unlock()
+	ctx := bctx.background()
+	opts := HnswSearchOptions{ ef_search: 64 }
+	for _ in 0 .. 24 {
+		mut r := h.nearest(&ctx, query, expected.len, opts) or {
+			errors.destroy_error(err)
+			assert false
+			break
+		}
+		assert r.plan_used() == .hnsw_graph
+		assert r.visited_nodes() == visited
+		actual := r.neighbors_view()
+		assert actual.len == expected.len
+		for i, hit in actual {
+			assert hit.id == expected[i].id
+			assert math.f64_bits(hit.distance) == math.f64_bits(expected[i].distance)
+		}
+		r.destroy()
+	}
+	h.destroy()
+}
+
+fn run_hnsw_graph_readers(h &HnswIndex, query []f64, hits []Neighbor, visited int) {
+	mut gate := sync.new_mutex()
+	defer {
+		gate.destroy()
+		unsafe { free(gate) }
+	}
+	reader_count := 8
+	mut readers := []thread{cap: reader_count}
+	defer {
+		unsafe { readers.free() }
+	}
+	gate.lock()
+	for _ in 0 .. reader_count {
+		reader := h.clone_handle() or { panic(err) }
+		readers << spawn hnsw_graph_reader(reader, mut gate, query, hits, visited)
+	}
+	gate.unlock()
+	readers.wait()
+}
+
+fn test_hnsw_concurrent_graph_readers_preserve_order_scores_and_visited_count() ! {
+	ctx := bctx.background()
+	cfg := HnswConfig{
+		...make_hnsw_cfg(33, .cosine, 262144)
+		fp_mode: .approx
+	}
+	mut h := new_hnsw_index(cfg)!
+	defer {
+		h.destroy()
+	}
+	mut v := []f64{len: cfg.dim}
+	defer {
+		unsafe { v.free() }
+	}
+	for i in 0 .. 96 {
+		for j in 0 .. v.len {
+			v[j] = f64((i * 17 + j * 13 + i * j) % 71 - 35) / 19.0
+		}
+		h.add(VectorId(i + 1), v)!
+	}
+	mut expected := h.nearest(&ctx, v, 8, HnswSearchOptions{ ef_search: 64 })!
+	defer {
+		expected.destroy()
+	}
+	run_hnsw_graph_readers(&h, v, expected.neighbors_view(), expected.visited_nodes())
+}
+
+fn test_hnsw_concurrent_first_reads_after_slab_growth() ! {
+	ctx := bctx.background()
+	cfg := make_hnsw_cfg(33, .cosine, 262144)
+	mut h := new_hnsw_index(cfg)!
+	defer {
+		h.destroy()
+	}
+	mut flat := new_flat_index(make_flat_cfg(cfg.dim, cfg.metric, cfg.tie_break, 262144))!
+	defer {
+		flat.destroy()
+	}
+	mut v := []f64{len: cfg.dim}
+	defer {
+		unsafe { v.free() }
+	}
+	for i in 0 .. 17 {
+		for j in 0 .. v.len {
+			v[j] = f64((i * 17 + j * 13 + i * j) % 71 - 35) / 19.0
+		}
+		h.add(VectorId(i + 1), v)!
+		flat.add(VectorId(i + 1), v)!
+		if i == 0 || i == 16 {
+			// The oracle must not query HNSW before the first readers touch the new slab.
+			mut expected := flat.nearest(&ctx, v, i + 1)!
+			defer {
+				expected.destroy()
+			}
+			run_hnsw_graph_readers(&h, v, expected.neighbors_view(), i + 1)
+		}
 	}
 }
 

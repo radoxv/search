@@ -56,6 +56,7 @@ pub struct PreparedVector {
 mut:
 	id          VectorId
 	vec         []f64
+	hnsw_norm   f64
 	lease       resources.Lease
 	has_lease   bool
 	is_upsert   bool
@@ -319,6 +320,37 @@ pub fn (m Metric) distance(a []f64, b []f64) !f64 {
 			return errors.new_literal(err_invalid_config, .invalid_input, 'metric kind is unset')
 		}
 	}
+}
+
+// Both inputs have already passed validate_vec or snapshot validation.
+@[inline]
+fn l2_squared_approx_validated(a []f64, b []f64) !f64 {
+	mut s0 := 0.0
+	mut s1 := 0.0
+	mut s2 := 0.0
+	mut s3 := 0.0
+	mut i := 0
+	for a.len - i >= 4 {
+		d0 := a[i] - b[i]
+		d1 := a[i + 1] - b[i + 1]
+		d2 := a[i + 2] - b[i + 2]
+		d3 := a[i + 3] - b[i + 3]
+		s0 += d0 * d0
+		s1 += d1 * d1
+		s2 += d2 * d2
+		s3 += d3 * d3
+		i += 4
+	}
+	for i < a.len {
+		d := a[i] - b[i]
+		s0 += d * d
+		i++
+	}
+	res := (s0 + s1) + (s2 + s3)
+	if !math.is_finite(res) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite l2_squared distance')
+	}
+	return res
 }
 
 // normalize_into L2-normalizes src into dst without mutating dst on error, returning
@@ -819,7 +851,9 @@ pub:
 
 struct HnswState {
 mut:
-	mtx              &sync.Mutex = unsafe { nil }
+	mtx              &sync.RwMutex = unsafe { nil }
+	visited_mtx      &sync.Mutex   = unsafe { nil }
+	visited_pool     []HnswVisited
 	refs             i64
 	closed           bool
 	cfg              HnswConfig
@@ -832,6 +866,7 @@ mut:
 	has_active_lease bool
 	used_bytes       u64
 	vectors          []f64
+	slot_norms       []f64
 	slot_ids         []VectorId
 	slot_levels      []int
 	links            [][][]int
@@ -846,12 +881,10 @@ mut:
 	live_containers  hash.HashMap[u64, int]
 	slot_tombstones  bitset.Bitmap
 	tomb_containers  hash.HashMap[u64, int]
-	visited_marks    []u64
-	visited_gen      u64
 }
 
-// HnswIndex is a ref-counted, mutex-protected HNSW approximate nearest-neighbor index.
-// Shared closed state and mutex live in shared heap state; close() applies to all clones.
+// HnswIndex is a ref-counted HNSW approximate nearest-neighbor index with concurrent readers.
+// The read/write lock and closed flag live in shared heap state; close() applies to all clones.
 // Use clone_handle() for concurrent worker threads and call destroy() on each handle.
 pub struct HnswIndex {
 mut:

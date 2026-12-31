@@ -116,7 +116,7 @@ pub fn (idx &FlatIndex) encode_bytes() ![]u8 {
 	return out
 }
 
-fn check_decoded_vec_norm(vec []f64, norm_pol NormalizeInputPolicy, metric MetricKind, zero_norm ZeroNormPolicy) ! {
+fn check_decoded_vec_norm(vec []f64, norm_pol NormalizeInputPolicy, metric MetricKind, zero_norm ZeroNormPolicy) !f64 {
 	if norm_pol != .l2_normalize {
 		if metric == .cosine && zero_norm == .reject {
 			norm := numeric.norm_l2(vec, .reject) or { return map_numeric_err(err) }
@@ -126,8 +126,9 @@ fn check_decoded_vec_norm(vec []f64, norm_pol NormalizeInputPolicy, metric Metri
 			if norm == 0.0 {
 				return errors.new_literal(err_corrupt, .corrupt, 'decoded zero-norm vector under cosine reject policy')
 			}
+			return norm
 		}
-		return
+		return 0.0
 	}
 	norm := numeric.norm_l2(vec, .reject) or { return map_numeric_err(err) }
 	if !math.is_finite(norm) {
@@ -135,13 +136,14 @@ fn check_decoded_vec_norm(vec []f64, norm_pol NormalizeInputPolicy, metric Metri
 	}
 	if norm == 0.0 {
 		if metric == .cosine && zero_norm == .max_distance {
-			return
+			return 0.0
 		}
 		return errors.new_literal(err_corrupt, .corrupt, 'decoded zero-norm vector under l2_normalize')
 	}
 	if math.abs(norm - 1.0) > 1e-4 {
 		return errors.new_literal(err_corrupt, .corrupt, 'decoded vector is not unit-normalized')
 	}
+	return norm
 }
 
 fn populate_flat_state(mut r codec.Reader, mut st FlatState, count int, dim int) ! {
@@ -244,7 +246,7 @@ pub fn decode_flat_bytes(raw []u8, cfg FlatConfig) !FlatIndex {
 			}
 			tmp_vec[d] = val
 		}
-		check_decoded_vec_norm(tmp_vec, cfg.normalize, cfg.metric, cfg.zero_norm)!
+		_ = check_decoded_vec_norm(tmp_vec, cfg.normalize, cfg.metric, cfg.zero_norm)!
 	}
 	seen_ids.sort()
 	for i := 1; i < count; i++ {
@@ -296,9 +298,9 @@ pub fn (idx &HnswIndex) encode_bytes() ![]u8 {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'hnsw index is uninitialized')
 	}
 	mut st := idx.state
-	st.mtx.lock()
+	st.mtx.rlock()
 	defer {
-		st.mtx.unlock()
+		st.mtx.runlock()
 	}
 	if st.closed {
 		return errors.new_literal(err_closed, .closed, 'hnsw index is closed')
@@ -364,7 +366,7 @@ fn decode_hnsw_into(mut r codec.Reader, cfg HnswConfig, total_slots int, entry_s
 	dim := cfg.dim
 	if total_slots > 0 {
 		st.ensure_slot_cap(total_slots)!
-		st.update_aggregate_lease(u64(total_slots) * hnsw_entry_bytes(dim, cfg.m))!
+		st.update_aggregate_lease(u64(total_slots) * hnsw_entry_bytes(cfg))!
 	}
 	mut observed_max_live_level := -1
 	for s in 0 .. total_slots {
@@ -396,8 +398,15 @@ fn decode_hnsw_into(mut r codec.Reader, cfg HnswConfig, total_slots int, entry_s
 			}
 			st.vectors[base + d] = val
 		}
-		check_decoded_vec_norm(st.vectors[base..base + dim], cfg.normalize, cfg.metric,
-			cfg.zero_norm)!
+		vec := unsafe { st.vectors[base..base + dim] }
+		if cfg.metric == .cosine && cfg.normalize == .raw && cfg.zero_norm == .max_distance {
+			st.slot_norms[s] = hnsw_cosine_norm(vec)!
+		} else {
+			norm := check_decoded_vec_norm(vec, cfg.normalize, cfg.metric, cfg.zero_norm)!
+			if cfg.metric == .cosine {
+				st.slot_norms[s] = norm
+			}
+		}
 		for l in 0 .. lvl + 1 {
 			m_max := if l == 0 { cfg.m * 2 } else { cfg.m }
 			deg_u32 := r.read_u32() or { return map_codec_err(err) }
@@ -523,7 +532,7 @@ pub fn decode_hnsw_bytes(raw []u8, cfg HnswConfig) !HnswIndex {
 		if u64(total_slots) > u64(r.remaining()) / min_slot_bytes {
 			return errors.new_literal(err_corrupt, .corrupt, 'SHNS slot count exceeds payload length')
 		}
-		entry_b := hnsw_entry_bytes(cfg.dim, cfg.m)
+		entry_b := hnsw_entry_bytes(cfg)
 		if u64(total_slots) > cfg.memory_budget_bytes / entry_b {
 			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'SHNS exceeds memory_budget_bytes')
 		}

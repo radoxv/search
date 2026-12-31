@@ -7,7 +7,7 @@ GC** and **`-gc none`** (verified with 0 leaks under GCC ASan/LSan/UBSan via
 
 V does not provide static affine/move-only borrow checking or automatic RAII
 destructors. `radoxv/search` enforces deterministic resource lifetimes through
-single-owner types, ref-counted mutex-protected handles for concurrent indexes
+single-owner types, ref-counted lock-protected handles for concurrent indexes
 (`fulltext.Index`, `vector.HnswIndex`, `search.HybridIndex`), strictly
 idempotent `close()`/`destroy()`, contiguous byte buffers avoiding per-string
 allocations, explicit `base.resources.Budget` leases, and static-literal
@@ -23,7 +23,7 @@ allocations, explicit `base.resources.Budget` leases, and static-literal
 | **Borrowed input struct** | `fulltext.Document`, `search.HybridDocument`, `*Config` structs containing borrowed slices (`AnalyzerConfig.stopwords`, `AnalyzerConfig.locale`) | Caller owns input slices/strings; constructors and mutators deep-copy or intern all retained data and **never** retain caller slices/strings | Do not destroy index-copied data through input struct |
 | **Non-owning view (0 heap, borrowed)** | `TokenStream.term_bytes(i)`, `TokenStream.term_str(i)` (NUL-terminated inside packed buffer), `SearchResult.hits_view()`, `vector.SearchResult.neighbors_view()`, `HybridResult.hits_view()` | **Never free/destroy** | Valid strictly while owning `TokenStream` / `*Result` is alive and unmutated |
 | **Single-owner heap value** | `analyzer.Analyzer`, `analyzer.TokenStream`, `fulltext.Query`, `fulltext.PreparedDoc`, `fulltext.SearchResult`, `fulltext.Snapshot`, `vector.FlatIndex`, `vector.PreparedVector`, `vector.SearchResult`, `quantize.QuantizedIndex`, `search.HybridResult`, returned `bitset.Bitmap` from `posting_bitmap`/`tag_bitmap`, returned `[]u8` from `encode_bytes` | Call `destroy()` (or `unsafe { raw.free() }` for `[]u8`) idempotently under `-gc none` | **Single owner only:** never destroy shallow struct copies |
-| **Ref-counted concurrent handle** | `fulltext.Index`, `vector.HnswIndex`, `search.HybridIndex` | Shared `closed` flag, `&sync.Mutex`, and atomic `refs` live in shared heap state. `close()` marks the shared state closed for **all** clones (in-flight ops holding the mutex finish cleanly first); `destroy()` releases only the calling handle and frees shared state when `refs == 0`. Never concurrently call `destroy()` on the exact same handle value being used by another thread — give each thread its own handle via `clone_handle()` | Use `clone_handle()` before sharing across threads; never destroy shallow struct copies |
+| **Ref-counted concurrent handle** | `fulltext.Index`, `vector.HnswIndex`, `search.HybridIndex` | The `closed` flag, lock, and atomic `refs` live in shared heap state. `close()` marks the shared state closed for **all** clones (in-flight ops holding the lock finish cleanly first); `destroy()` releases only the calling handle and frees shared state when `refs == 0`. Never concurrently call `destroy()` on the exact same handle value being used by another thread — give each thread its own handle via `clone_handle()` | Use `clone_handle()` before sharing across threads; never destroy shallow struct copies |
 
 ---
 
@@ -84,9 +84,15 @@ using an internal `base.resources.Budget`:
 | `fulltext.Index` (via `clone_handle()`) | Thread-safe (`&sync.Mutex` protecting postings, doc stats, tags, revision, and budget); returned `Snapshot` and `SearchResult` are independent single-owner values | `fulltext/fulltext_test.v` (`make tsan`) |
 | `fulltext.Snapshot` | Immutable point-in-time snapshot; single-owner cleanup (`destroy()`) | `fulltext/fulltext_test.v` |
 | `vector.FlatIndex` | Single-owner, externally synchronized (pure exact oracle / local index) | `vector/vector_test.v` |
-| `vector.HnswIndex` (via `clone_handle()`) | Thread-safe (`&sync.Mutex` protecting graph layers, vectors, live/tombstone bitmaps, RNG, and budget); returned `SearchResult` is independent single-owner | `vector/vector_test.v` (`make tsan`) |
+| `vector.HnswIndex` (via `clone_handle()`) | Concurrent reads and exclusive writes (`&sync.RwMutex` protecting the graph, vectors, bitmaps, RNG, and budget); returned `SearchResult` is independent single-owner | `vector/vector_test.v` (`make tsan`) |
 | `quantize.QuantizedIndex` | Single-owner, externally synchronized | `quantize/quantize_test.v` |
 | `search.HybridIndex` (via `clone_handle()`) | Thread-safe (`&sync.Mutex` serializing cross-index atomic `add`/`upsert`/`remove`, filtered hybrid `search`, and transactional `save_to_store`) | `search_test.v` (`make tsan`) |
+
+HNSW counts one cached `f64` norm per cosine slot in its retained index budget,
+including tombstones. Graph traversals borrow private visited marks. Up to four
+buffers, each at most `max_slots` marks, are cached separately from index
+accounting; surplus buffers are freed when the traversal ends. Compaction
+clears the old scratch cache.
 
 ---
 
