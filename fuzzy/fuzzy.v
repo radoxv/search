@@ -905,8 +905,9 @@ fn maybe_compact_arenas_locked(mut d FuzzyData) {
 }
 
 struct SpanPair {
-	start int
-	end   int
+	start    int
+	end      int
+	prev_new int
 }
 
 fn encode_codepoints_into(tb []u8, max_units int, mut syms []u32) !int {
@@ -926,23 +927,20 @@ fn encode_graphemes_spans_into(d &FuzzyData, tb []u8, max_units int, mut g_spans
 	g_spans.clear()
 	tv := ctext.view_bytes(tb) or { return map_text_err(err) }
 	mut it := tv.graphemes_with_profile(d.profile) or { return map_text_err(err) }
-	mut new_unique := []SpanPair{cap: 16}
-	unsafe { new_unique.flags.set(.noslices) }
+	mut last_new := -1
+	mut new_count := 0
 	mut new_cluster_bytes := u64(0)
 	for {
 		g := it.next() or { break }
 		if g_spans.len >= max_units {
-			unsafe { new_unique.free() }
 			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'term unit length exceeds max_term_units')
 		}
-		g_spans << SpanPair{
-			start: g.start
-			end:   g.end
-		}
+		mut prev_new := -1
 		g_slice := unsafe { (&u8(tb.data) + g.start).vbytes(g.end - g.start) }
 		if d.find_cluster_id(g_slice) == 0 {
 			mut dup := false
-			for prev in new_unique {
+			for idx := last_new; idx >= 0; idx = g_spans[idx].prev_new {
+				prev := g_spans[idx]
 				prev_slice := unsafe { (&u8(tb.data) + prev.start).vbytes(prev.end - prev.start) }
 				if bytes_equal_u8(prev_slice, g_slice) {
 					dup = true
@@ -950,17 +948,19 @@ fn encode_graphemes_spans_into(d &FuzzyData, tb []u8, max_units int, mut g_spans
 				}
 			}
 			if !dup {
-				new_unique << SpanPair{
-					start: g.start
-					end:   g.end
-				}
+				prev_new = last_new
+				last_new = g_spans.len
+				new_count++
 				new_cluster_bytes += u64(24) + u64(g.end - g.start)
 			}
 		}
+		g_spans << SpanPair{
+			start:    g.start
+			end:      g.end
+			prev_new: prev_new
+		}
 	}
-	new_cnt := new_unique.len
-	unsafe { new_unique.free() }
-	return g_spans.len, new_cnt, new_cluster_bytes
+	return g_spans.len, new_count, new_cluster_bytes
 }
 
 fn commit_graphemes_locked(mut d FuzzyData, tb []u8, g_spans []SpanPair, mut syms []u32) ! {
@@ -1088,7 +1088,8 @@ fn add_or_upsert_slot_locked(mut st FuzzyState, term_id TermId, raw_term string,
 	}
 
 	mut syms := []u32{cap: if d.unit == .bytes { 0 } else { tb.len }}
-	mut g_spans := []SpanPair{cap: if d.unit == .graphemes { tb.len } else { 0 }}
+	span_cap := if tb.len < d.max_term_units { tb.len } else { d.max_term_units }
+	mut g_spans := []SpanPair{cap: if d.unit == .graphemes { span_cap } else { 0 }}
 	mut new_cluster_count := 0
 	mut new_cluster_bytes := u64(0)
 	mut unit_len := 0
