@@ -4,6 +4,8 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+- Add a fail-closed Linux CI gate requiring 65% line coverage in each executable library source file.
+
 ## 0.3.2
 
 - Remove PQ encoding buffers and reuse grapheme spans for deduplication; update vlint, DRIFT, and shared CI pins.
