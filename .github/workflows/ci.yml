@@ -15,12 +15,13 @@ concurrency:
 
 jobs:
   ci:
-    uses: radoxv/.github/.github/workflows/v-library-ci.yml@46d2a08ab052efed4b0dbba4199985d06ef90520 # v1.0.11
+    uses: radoxv/.github/.github/workflows/v-library-ci.yml@a7470a2bad14411e81e61bf719b6371d7980dbb2 # v1.0.12
     with:
       v_deps: 'radoxv/base@v0.4.1:base,radoxv/memory@v0.4.0:memory,radoxv/kernels@v0.5.0:kernels,radoxv/codec@v0.3.1:codec,radoxv/collections@v0.3.2:collections,radoxv/tasks@v0.5.1:tasks,radoxv/storage@v0.2.3:storage'
       run_ext_probe: true
       run_lsan: true
       run_tsan: true
       run_vlint: true
+      run_coverage_check: true
       run_bridge_provenance: true
       run_windows: true
