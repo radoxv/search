@@ -4,6 +4,8 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+## 0.3.3
+
 - **`search.vector`:** cache HNSW cosine norms, streamline approximate squared L2, and allow concurrent graph readers with reusable traversal scratch. Cosine norms add 8 bytes per slot to `memory_budget_bytes` accounting.
 - **`search.fulltext`:** speed up exact BM25 term and phrase scoring with precomputed IDF and forward posting cursors.
 - Add a fail-closed Linux CI gate requiring 65% line coverage in each executable library source file.
