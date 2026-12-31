@@ -159,43 +159,106 @@ fn empty_eval_result(max_containers int, has_lex bool) !EvalResult {
 	}
 }
 
-fn find_posting(postings []PostingEntry, doc_id DocId) int {
-	mut lo := 0
-	mut hi := postings.len - 1
-	for lo <= hi {
-		mid := lo + (hi - lo) / 2
-		did := postings[mid].doc_id
-		if did == doc_id {
-			return mid
-		}
-		if did < doc_id {
-			lo = mid + 1
-		} else {
-			hi = mid - 1
-		}
-	}
-	return -1
+struct Bm25PostingCursor {
+	postings []PostingEntry
+	idf      f64
+mut:
+	pos int
 }
 
-fn (d &FullTextData) score_term_for_doc(t_idx int, doc_id DocId) !f64 {
-	t := d.terms[t_idx]
-	df := int(t.doc_bitmap.cardinality())
+// Candidate IDs are ascending. Adjacent matches are cheap, while large gaps skip
+// exponentially before a lower-bound search in the last bracket.
+@[inline]
+fn (mut cur Bm25PostingCursor) advance(target DocId) {
+	postings := cur.postings
+	n := postings.len
+	if cur.pos >= n || postings[cur.pos].doc_id >= target {
+		return
+	}
+	mut lo := cur.pos + 1
+	mut hi := lo
+	mut step := 1
+	for hi < n && postings[hi].doc_id < target {
+		lo = hi + 1
+		if step >= n - hi {
+			hi = n
+			break
+		}
+		hi += step
+		step = if step <= (n - hi) / 2 { step * 2 } else { n - hi }
+	}
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if postings[mid].doc_id < target {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	cur.pos = lo
+}
+
+struct Bm25Scorer {
+	avgdl f64
+	k1    f64
+	b     f64
+mut:
+	terms []Bm25PostingCursor
+}
+
+fn (d &FullTextData) new_bm25_scorer(term_indices []int) !Bm25Scorer {
 	n := d.live_doc_count
-	if df == 0 || n == 0 {
-		return 0.0
+	mut terms := []Bm25PostingCursor{len: term_indices.len}
+	for i, ti in term_indices {
+		t := &d.terms[ti]
+		df := int(t.doc_bitmap.cardinality())
+		idf := d.ranker.idf(df, n) or {
+			unsafe { terms.free() }
+			return err
+		}
+		terms[i] = Bm25PostingCursor{
+			postings: t.postings
+			idf:      idf
+		}
 	}
-	d_slot := d.doc_map.get(u64(doc_id)) or { return 0.0 }
-	dl := d.docs[d_slot].doc_len
-	avgdl := f64(d.total_tokens) / f64(n)
-	pi := find_posting(t.postings, doc_id)
-	if pi < 0 {
-		return 0.0
+	return Bm25Scorer{
+		terms: terms
+		avgdl: f64(d.total_tokens) / f64(n)
+		k1:    d.ranker.params.k1
+		b:     d.ranker.params.b
 	}
-	tf := t.postings[pi].tf
-	if tf == 0 {
-		return 0.0
+}
+
+struct Bm25DocScore {
+	score   f64
+	matched int
+}
+
+fn (mut scorer Bm25Scorer) score_doc(did DocId) !Bm25DocScore {
+	mut score := 0.0
+	mut matched := 0
+	// Cursors are in original analyzed term order, not posting frequency order.
+	for mut cur in scorer.terms {
+		cur.advance(did)
+		if cur.pos >= cur.postings.len || cur.postings[cur.pos].doc_id != did {
+			continue
+		}
+		matched++
+		pe := &cur.postings[cur.pos]
+		if pe.tf == 0 {
+			continue
+		}
+		contribution := bm25_score_with_idf(cur.idf, pe.tf, pe.doc_len, scorer.avgdl, scorer.k1,
+			scorer.b)
+		if !math.is_finite(contribution) {
+			return errors.new_literal(err_invalid_query, .invalid_input, 'non-finite bm25 score')
+		}
+		score += contribution
 	}
-	return d.ranker.score_term(tf, dl, avgdl, df, n)
+	return Bm25DocScore{
+		score:   score
+		matched: matched
+	}
 }
 
 fn contains_int(arr []int, val int) bool {
@@ -310,6 +373,14 @@ fn (d &FullTextData) eval_term_tokens(ctx &bctx.Context, term_indices []int, has
 		empty_bm.destroy()
 		return empty_eval_result(d.max_containers, has_lex)
 	}
+	mut scorer := d.new_bm25_scorer(term_indices) or {
+		mut err_bm := bm
+		err_bm.destroy()
+		return err
+	}
+	defer {
+		unsafe { scorer.terms.free() }
+	}
 	mut doc_ids := []DocId{cap: cnt}
 	mut scores := []f64{cap: cnt}
 	mut mterms := []int{cap: cnt}
@@ -342,20 +413,17 @@ fn (d &FullTextData) eval_term_tokens(ctx &bctx.Context, term_indices []int, has
 				return err
 			}
 		}
-		mut s := 0.0
-		for t_idx in term_indices {
-			s += d.score_term_for_doc(t_idx, did) or {
-				mut err_bm := bm
-				err_bm.destroy()
-				unsafe {
-					doc_ids.free()
-					scores.free()
-					mterms.free()
-				}
-				return err
+		scored := scorer.score_doc(did) or {
+			mut err_bm := bm
+			err_bm.destroy()
+			unsafe {
+				doc_ids.free()
+				scores.free()
+				mterms.free()
 			}
+			return err
 		}
-		scores << s
+		scores << scored.score
 		mterms << term_indices.len
 	}
 	return EvalResult{
@@ -395,25 +463,24 @@ fn (d &FullTextData) eval_term_node(ctx &bctx.Context, raw_bytes []u8) !EvalResu
 	return d.eval_term_tokens(ctx, unique_tids, true)
 }
 
-fn (d &FullTextData) doc_matches_phrase(did DocId, tids []int, deltas []int, mut pos_lists [][]int, mut cursors []int) bool {
-	m := tids.len
+fn doc_matches_phrase(did DocId, phrase_terms []int, deltas []int, terms []Bm25PostingCursor, mut pos_lists [][]int, mut cursors []int) bool {
+	m := phrase_terms.len
 	if m == 0 {
 		return false
 	}
 	if m == 1 {
 		return true
 	}
-	// Collect posting slice for each phrase token for did via O(log df) binary search,
-	// selecting the shortest position list as the driver (r = argmin len).
+	// Select the shortest position list as the driver (r = argmin len).
 	mut rare_idx := 0
 	mut rare_len := max_int
 	for i in 0 .. m {
-		t := d.terms[tids[i]]
-		pi := find_posting(t.postings, did)
-		if pi < 0 || t.postings[pi].positions.len == 0 {
+		t := &terms[phrase_terms[i]]
+		if t.pos >= t.postings.len || t.postings[t.pos].doc_id != did
+			|| t.postings[t.pos].positions.len == 0 {
 			return false
 		}
-		pl := t.postings[pi].positions
+		pl := t.postings[t.pos].positions
 		pos_lists[i] = pl
 		cursors[i] = 0
 		if pl.len < rare_len {
@@ -483,17 +550,17 @@ fn (d &FullTextData) eval_phrase_node(ctx &bctx.Context, raw_bytes []u8) !EvalRe
 	if ts.len() == 0 {
 		return empty_eval_result(d.max_containers, true)
 	}
-	mut tids := []int{cap: ts.len()}
+	mut phrase_terms := []int{cap: ts.len()}
 	mut deltas := []int{cap: ts.len()}
 	mut unique_tids := []int{cap: ts.len()}
 	unsafe {
-		tids.flags.set(.noslices)
+		phrase_terms.flags.set(.noslices)
 		deltas.flags.set(.noslices)
 		unique_tids.flags.set(.noslices)
 	}
 	defer {
 		unsafe {
-			tids.free()
+			phrase_terms.free()
 			deltas.free()
 			unique_tids.free()
 		}
@@ -505,11 +572,13 @@ fn (d &FullTextData) eval_phrase_node(ctx &bctx.Context, raw_bytes []u8) !EvalRe
 		if t_idx < 0 {
 			return empty_eval_result(d.max_containers, true)
 		}
-		tids << t_idx
 		deltas << (ts.position(i)! - pos0)
-		if !contains_int(unique_tids, t_idx) {
+		mut cursor_idx := unique_tids.index(t_idx)
+		if cursor_idx < 0 {
+			cursor_idx = unique_tids.len
 			unique_tids << t_idx
 		}
+		phrase_terms << cursor_idx
 	}
 	cand_bm := d.intersect_term_bitmaps(unique_tids) or { return err }
 	cand_cnt := int(cand_bm.cardinality())
@@ -517,6 +586,14 @@ fn (d &FullTextData) eval_phrase_node(ctx &bctx.Context, raw_bytes []u8) !EvalRe
 		mut empty_cand := cand_bm
 		empty_cand.destroy()
 		return empty_eval_result(d.max_containers, true)
+	}
+	mut scorer := d.new_bm25_scorer(unique_tids) or {
+		mut err_cand := cand_bm
+		err_cand.destroy()
+		return err
+	}
+	defer {
+		unsafe { scorer.terms.free() }
 	}
 	mut cand_ids := []DocId{cap: cand_cnt}
 	unsafe {
@@ -541,8 +618,8 @@ fn (d &FullTextData) eval_phrase_node(ctx &bctx.Context, raw_bytes []u8) !EvalRe
 	mut doc_ids := []DocId{cap: cand_cnt}
 	mut scores := []f64{cap: cand_cnt}
 	mut mterms := []int{cap: cand_cnt}
-	mut pos_lists := [][]int{len: tids.len, cap: tids.len}
-	mut cursors := []int{len: tids.len, cap: tids.len}
+	mut pos_lists := [][]int{len: phrase_terms.len}
+	mut cursors := []int{len: phrase_terms.len}
 	unsafe {
 		doc_ids.flags.set(.noslices)
 		scores.flags.set(.noslices)
@@ -567,7 +644,10 @@ fn (d &FullTextData) eval_phrase_node(ctx &bctx.Context, raw_bytes []u8) !EvalRe
 				return err
 			}
 		}
-		if d.doc_matches_phrase(did, tids, deltas, mut pos_lists, mut cursors) {
+		for mut term in scorer.terms {
+			term.advance(did)
+		}
+		if doc_matches_phrase(did, phrase_terms, deltas, scorer.terms, mut pos_lists, mut cursors) {
 			bitmap_add_u32(mut out_bm, u32(did)) or {
 				bitmap_destroy_mut(mut out_bm)
 				unsafe {
@@ -578,21 +658,18 @@ fn (d &FullTextData) eval_phrase_node(ctx &bctx.Context, raw_bytes []u8) !EvalRe
 				}
 				return err
 			}
-			mut s := 0.0
-			for t_idx in unique_tids {
-				s += d.score_term_for_doc(t_idx, did) or {
-					bitmap_destroy_mut(mut out_bm)
-					unsafe {
-						cand_ids.free()
-						doc_ids.free()
-						scores.free()
-						mterms.free()
-					}
-					return err
+			scored := scorer.score_doc(did) or {
+				bitmap_destroy_mut(mut out_bm)
+				unsafe {
+					cand_ids.free()
+					doc_ids.free()
+					scores.free()
+					mterms.free()
 				}
+				return err
 			}
 			doc_ids << did
-			scores << s
+			scores << scored.score
 			mterms << unique_tids.len
 		}
 	}
@@ -1082,6 +1159,13 @@ fn (d &FullTextData) search_text_impl(ctx &bctx.Context, raw_query string, mode 
 			initialized: true
 		}
 	}
+	mut scorer := d.new_bm25_scorer(unique_tids) or {
+		cand_bm.destroy()
+		return err
+	}
+	defer {
+		unsafe { scorer.terms.free() }
+	}
 	mut doc_ids := []DocId{cap: cnt}
 	mut scores := []f64{cap: cnt}
 	mut mterms := []int{cap: cnt}
@@ -1112,39 +1196,17 @@ fn (d &FullTextData) search_text_impl(ctx &bctx.Context, raw_query string, mode 
 				return err
 			}
 		}
-		mut s := 0.0
-		mut mt := 0
-		if mode == .all_terms {
-			for t_idx in unique_tids {
-				s += d.score_term_for_doc(t_idx, did) or {
-					cand_bm.destroy()
-					unsafe {
-						doc_ids.free()
-						scores.free()
-						mterms.free()
-					}
-					return err
-				}
+		scored := scorer.score_doc(did) or {
+			cand_bm.destroy()
+			unsafe {
+				doc_ids.free()
+				scores.free()
+				mterms.free()
 			}
-			mt = unique_tids.len
-		} else {
-			for t_idx in unique_tids {
-				if d.terms[t_idx].doc_bitmap.contains(u32(did)) {
-					s += d.score_term_for_doc(t_idx, did) or {
-						cand_bm.destroy()
-						unsafe {
-							doc_ids.free()
-							scores.free()
-							mterms.free()
-						}
-						return err
-					}
-					mt++
-				}
-			}
+			return err
 		}
-		scores << s
-		mterms << mt
+		scores << scored.score
+		mterms << scored.matched
 	}
 	mut er := EvalResult{
 		bitmap:  cand_bm

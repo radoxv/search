@@ -765,10 +765,10 @@ fn batch_l2sq_approx_4q(qbuf []f64, q0_off int, q1_off int, q2_off int, q3_off i
 	return r0, r1, r2, r3
 }
 
-// batch_cosine_from_norms computes exact bit-for-bit cosine distance reusing precomputed
+// cosine_from_norms computes exact bit-for-bit cosine distance reusing precomputed
 // numeric.norm_l2 norms for q_slice and db_slice.
 @[inline]
-fn batch_cosine_from_norms(q_slice []f64, db_slice []f64, na f64, nb f64, fp_mode kernels.FpMode, zero_norm ZeroNormPolicy) !f64 {
+fn cosine_from_norms(q_slice []f64, db_slice []f64, na f64, nb f64, fp_mode kernels.FpMode, zero_norm ZeroNormPolicy) !f64 {
 	if na == 0.0 || nb == 0.0 {
 		if zero_norm == .reject {
 			return errors.new_literal(err_zero_norm, .invalid_input, 'zero-norm vector in cosine metric')
@@ -984,7 +984,7 @@ fn (idx &FlatIndex) nearest_batch_impl(ctx &bctx.Context, queries []f64, query_c
 					nb := db_norms[ti]
 					for q in q_start .. q_end {
 						q_slice := unsafe { qbuf[q * dim..(q + 1) * dim] }
-						dist := batch_cosine_from_norms(q_slice, db_slice, q_norms[q],
+						dist := cosine_from_norms(q_slice, db_slice, q_norms[q],
 							nb, st.cfg.fp_mode, st.cfg.zero_norm)!
 						visited++
 						flat_batch_heap_consider(mut heaps, mut heap_lens, q, cap_k,

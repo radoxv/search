@@ -10,9 +10,9 @@ import collections.bitset
 import collections.tree
 import math
 
-// bmw_score_term_fast matches Ranker.score_term bit-for-bit using a precomputed idf_val.
+// bm25_score_with_idf matches Ranker.score_term bit-for-bit using a precomputed IDF.
 @[inline]
-fn bmw_score_term_fast(idf_val f64, term_freq int, doc_len int, avg_doc_len f64, k1 f64, b f64) f64 {
+fn bm25_score_with_idf(idf_val f64, term_freq int, doc_len int, avg_doc_len f64, k1 f64, b f64) f64 {
 	tf := f64(term_freq)
 	dl := f64(doc_len)
 	dl_norm := 1.0 - b + b * dl / avg_doc_len
@@ -403,7 +403,7 @@ fn (d &FullTextData) search_bmw_disjunctive(ctx &bctx.Context, unique_tids []int
 				for c_idx in eval_orig {
 					cur := cursors[c_idx]
 					pe := d.terms[cur.t_idx].postings[cur.pos]
-					term_score := bmw_score_term_fast(cur.idf_val, pe.tf, pe.doc_len,
+					term_score := bm25_score_with_idf(cur.idf_val, pe.tf, pe.doc_len,
 						avgdl, k1, b)
 					if !math.is_finite(term_score) {
 						return errors.new_literal(err_invalid_query, .invalid_input, 'non-finite search score')
