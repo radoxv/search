@@ -4,6 +4,8 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+## 0.3.2
+
 - Remove PQ encoding buffers and reuse grapheme spans for deduplication; update vlint, DRIFT, and shared CI pins.
 - **`search.fulltext`:** clarify that bitmap filtering precedes top-k selection but does not change the corpus used for BM25 statistics.
 - **Tooling (`vlint.toml`):** enable `vlint 0.3.6` rules `mem-spawn-stack-addr-leak = "error"` (`vlang/v#35004`) and `mem-uninit-voidptr-hazard = "warn"` (76/76 rules).
